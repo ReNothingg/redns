@@ -26,6 +26,10 @@
   grid-template-columns: 80px 150px 1fr 190px;
 }
 
+.log > .row.dns {
+  grid-template-columns: 72px 140px 60px minmax(0, 1fr) 82px 120px 84px 64px;
+}
+
 .log > .row.conn.err .host {
   color: var(--down);
 }
@@ -67,11 +71,22 @@
   .log > .row.conn {
     grid-template-columns: 64px 1fr 96px;
   }
+  .log > .row.dns {
+    grid-template-columns: 58px minmax(0, 1fr) 96px 64px;
+  }
+  .log > .row.dns .pr,
+  .log > .row.dns .rc,
+  .log > .row.dns .ms {
+    display: none;
+  }
   .log > .row.ev {
     grid-template-columns: 1fr;
     gap: 2px;
   }
   .log > .row.ev .cl {
     display: block;
+  }
+  .log > .row.ev.th {
+    display: none;
   }
 }

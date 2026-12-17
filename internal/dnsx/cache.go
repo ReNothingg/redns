@@ -23,6 +23,7 @@ type cacheKey struct {
 
 type cacheEntry struct {
 	msg      *dns.Msg
+	source   string
 	stored   time.Time
 	ttl      uint32
 	hits     atomic.Uint32
@@ -127,12 +128,12 @@ func (c *Cache) TTLFor(m *dns.Msg) uint32 {
 	return ttl
 }
 
-func (c *Cache) Set(k cacheKey, m *dns.Msg) {
+func (c *Cache) Set(k cacheKey, m *dns.Msg, source string) {
 	ttl := c.TTLFor(m)
 	if ttl == 0 {
 		return
 	}
-	e := &cacheEntry{msg: m, stored: c.now(), ttl: ttl}
+	e := &cacheEntry{msg: m, source: source, stored: c.now(), ttl: ttl}
 	s := c.shard(k)
 	s.mu.Lock()
 	if len(s.m) >= c.perShard {
@@ -198,6 +199,7 @@ type dumpEntry struct {
 	ECS    string
 	Stored int64
 	TTL    uint32
+	Source string
 	Msg    []byte
 }
 
@@ -215,7 +217,7 @@ func (c *Cache) Save(path string) (int, error) {
 			if err != nil {
 				continue
 			}
-			d := dumpEntry{Name: k.name, Qtype: k.qtype, DO: k.do, CD: k.cd, Stored: e.stored.UnixNano(), TTL: e.ttl, Msg: b}
+			d := dumpEntry{Name: k.name, Qtype: k.qtype, DO: k.do, CD: k.cd, Stored: e.stored.UnixNano(), TTL: e.ttl, Source: e.source, Msg: b}
 			if k.ecs.IsValid() {
 				d.ECS = k.ecs.String()
 			}
@@ -262,7 +264,7 @@ func (c *Cache) Load(path string) (int, error) {
 	now := c.now()
 	n := 0
 	for _, d := range in {
-		e := &cacheEntry{stored: time.Unix(0, d.Stored), ttl: d.TTL}
+		e := &cacheEntry{stored: time.Unix(0, d.Stored), ttl: d.TTL, source: d.Source}
 		if e.stored.After(now) || now.After(e.expires().Add(c.stale)) {
 			continue
 		}
