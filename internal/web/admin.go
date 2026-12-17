@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/netip"
@@ -218,6 +219,9 @@ func (a *admin) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		"upstreams/save":       {http.MethodPost, a.saveUpstreams},
 		"upstreams/reset":      {http.MethodPost, a.resetUpstreams},
 		"upstreams/test":       {http.MethodPost, a.testUpstream},
+		"block":                {http.MethodGet, a.block},
+		"block/save":           {http.MethodPost, a.saveBlock},
+		"block/reset":          {http.MethodPost, a.resetBlock},
 		"log":                  {http.MethodGet, a.log},
 		"conns":                {http.MethodGet, a.conns},
 		"audit":                {http.MethodGet, a.auditLog},
@@ -943,6 +947,58 @@ func (a *admin) resetUpstreams(rw http.ResponseWriter, r *http.Request) {
 	}
 	a.record(r, false, "Upstream сброшен к конфигу", "")
 	writeJSON(rw, a.w.o.Upstreams())
+}
+
+func (a *admin) block(rw http.ResponseWriter, r *http.Request) {
+	if a.w.o.Block == nil {
+		http.Error(rw, "block unavailable", http.StatusNotFound)
+		return
+	}
+	writeJSON(rw, a.w.o.Block())
+}
+
+func blockDetail(enabled bool, allow, domains []string) string {
+	state := "выключена"
+	if enabled {
+		state = "включена"
+	}
+	return fmt.Sprintf("%s · исключений: %d · вручную: %d", state, len(allow), len(domains))
+}
+
+func (a *admin) saveBlock(rw http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled bool     `json:"enabled"`
+		Allow   []string `json:"allow"`
+		Domains []string `json:"domains"`
+	}
+	if err := decode(r, &body); err != nil {
+		http.Error(rw, "bad request", http.StatusBadRequest)
+		return
+	}
+	if a.w.o.SetBlock == nil || a.w.o.Block == nil {
+		http.Error(rw, "block unavailable", http.StatusNotFound)
+		return
+	}
+	if err := a.w.o.SetBlock(body.Enabled, body.Allow, body.Domains); err != nil {
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
+	}
+	view := a.w.o.Block()
+	a.record(r, false, "Блокировка изменена", blockDetail(view.Enabled, view.Allow, view.Domains))
+	writeJSON(rw, view)
+}
+
+func (a *admin) resetBlock(rw http.ResponseWriter, r *http.Request) {
+	if a.w.o.ResetBlock == nil || a.w.o.Block == nil {
+		http.Error(rw, "block unavailable", http.StatusNotFound)
+		return
+	}
+	if err := a.w.o.ResetBlock(); err != nil {
+		http.Error(rw, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	a.record(r, false, "Блокировка сброшена к конфигу", "")
+	writeJSON(rw, a.w.o.Block())
 }
 
 func (a *admin) testUpstream(rw http.ResponseWriter, r *http.Request) {

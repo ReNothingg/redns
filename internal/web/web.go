@@ -68,6 +68,9 @@ type Options struct {
 	SetUpstreams   func(servers, fallback []string) error
 	ResetUpstreams func() error
 	ProbeUpstream  func(ctx context.Context, server string) (dnsx.ProbeResult, error)
+	Block          func() BlockView
+	SetBlock       func(enabled bool, allow, domains []string) error
+	ResetBlock     func() error
 	PasswordHash   func() string
 	AdminPublic    func() bool
 	Audit          *audit.Log

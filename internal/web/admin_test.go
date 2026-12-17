@@ -138,3 +138,69 @@ func TestAdminTestUpstream(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminBlockGet(t *testing.T) {
+	view := BlockView{Enabled: true, Allow: []string{"oneme.ru"}, Domains: []string{}, Source: "config",
+		ConfigEnabled: true, ConfigAllow: []string{"oneme.ru"}}
+	a := testAdmin(t, Options{Block: func() BlockView { return view }})
+	rec := httptest.NewRecorder()
+	a.block(rec, httptest.NewRequest(http.MethodGet, "/admin/api/block", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code = %d", rec.Code)
+	}
+	var got BlockView
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Source != "config" || !got.Enabled || len(got.Allow) != 1 || got.Allow[0] != "oneme.ru" {
+		t.Fatalf("view = %+v", got)
+	}
+}
+
+func TestAdminSaveBlock(t *testing.T) {
+	var gotEnabled bool
+	var gotAllow, gotDomains []string
+	view := BlockView{Source: "admin"}
+	a := testAdmin(t, Options{
+		Block: func() BlockView { return view },
+		SetBlock: func(enabled bool, allow, domains []string) error {
+			gotEnabled, gotAllow, gotDomains = enabled, allow, domains
+			view.Enabled, view.Allow, view.Domains = enabled, allow, domains
+			return nil
+		},
+	})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/block/save",
+		strings.NewReader(`{"enabled":true,"allow":["oneme.ru"],"domains":["ads.example.com"]}`))
+	a.saveBlock(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if !gotEnabled || len(gotAllow) != 1 || gotAllow[0] != "oneme.ru" || len(gotDomains) != 1 || gotDomains[0] != "ads.example.com" {
+		t.Fatalf("args: %v %v %v", gotEnabled, gotAllow, gotDomains)
+	}
+
+	bad := testAdmin(t, Options{
+		Block:    func() BlockView { return view },
+		SetBlock: func(bool, []string, []string) error { return errors.New("некорректный домен: \"bad\"") },
+	})
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/admin/api/block/save", strings.NewReader(`{"enabled":true,"allow":["bad"],"domains":[]}`))
+	bad.saveBlock(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "домен") {
+		t.Fatalf("bad save: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+}
+
+func TestAdminResetBlock(t *testing.T) {
+	called := false
+	a := testAdmin(t, Options{
+		Block:      func() BlockView { return BlockView{Source: "config"} },
+		ResetBlock: func() error { called = true; return nil },
+	})
+	rec := httptest.NewRecorder()
+	a.resetBlock(rec, httptest.NewRequest(http.MethodPost, "/admin/api/block/reset", nil))
+	if rec.Code != http.StatusOK || !called {
+		t.Fatalf("code=%d called=%v", rec.Code, called)
+	}
+}
