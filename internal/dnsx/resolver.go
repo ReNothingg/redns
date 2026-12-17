@@ -53,7 +53,7 @@ type Resolver struct {
 	opt     Options
 	policy  atomic.Pointer[Policy]
 	cache   *Cache
-	up      *Upstream
+	up      atomic.Pointer[Upstream]
 	access  *access.Access
 	stats   *stats.Stats
 	hinter  Hinter
@@ -61,6 +61,8 @@ type Resolver struct {
 	isolate IsolateFunc
 	sf      singleflight.Group
 }
+
+func (r *Resolver) SetUpstream(u *Upstream) { r.up.Store(u) }
 
 func (r *Resolver) SetProbes(p *Probes) { r.probes = p }
 
@@ -73,7 +75,8 @@ func NewResolver(opt Options, p *Policy, cache *Cache, up *Upstream, acc *access
 	if opt.BlockTTL == 0 {
 		opt.BlockTTL = 60
 	}
-	r := &Resolver{opt: opt, cache: cache, up: up, access: acc, stats: st, hinter: h}
+	r := &Resolver{opt: opt, cache: cache, access: acc, stats: st, hinter: h}
+	r.up.Store(up)
 	r.policy.Store(p)
 	return r
 }
@@ -113,6 +116,7 @@ func (r *Resolver) Resolve(ctx context.Context, req *dns.Msg, c Client) *dns.Msg
 	var (
 		resp   *dns.Msg
 		action string
+		source string
 	)
 	switch {
 	case q.Qclass != dns.ClassINET:
@@ -120,19 +124,19 @@ func (r *Resolver) Resolve(ctx context.Context, req *dns.Msg, c Client) *dns.Msg
 	case q.Qtype == dns.TypeANY:
 		resp, action = r.anyReply(req), "any"
 	default:
-		resp, action = r.resolveIN(ctx, req, q, name, c)
+		resp, action, source = r.resolveIN(ctx, req, q, name, c)
 	}
-	r.log(start, c, name, q.Qtype, action, resp)
+	r.log(start, c, name, q.Qtype, action, source, resp)
 	return resp
 }
 
-func (r *Resolver) resolveIN(ctx context.Context, req *dns.Msg, q dns.Question, name string, c Client) (*dns.Msg, string) {
+func (r *Resolver) resolveIN(ctx context.Context, req *dns.Msg, q dns.Question, name string, c Client) (*dns.Msg, string, string) {
 	p := r.policy.Load()
 	act, _ := p.Decide(name)
 	switch act {
 	case ActSelf:
 		r.probes.record(name, c.Proto)
-		return r.addrReply(req, q, r.opt.IPv4, r.opt.IPv6, r.opt.AnswerTTL), "self"
+		return r.addrReply(req, q, r.opt.IPv4, r.opt.IPv6, r.opt.AnswerTTL), "self", ""
 	case ActHosts:
 		var v4, v6 []netip.Addr
 		for _, a := range p.Hosts[name] {
@@ -142,11 +146,11 @@ func (r *Resolver) resolveIN(ctx context.Context, req *dns.Msg, q dns.Question, 
 				v6 = append(v6, a)
 			}
 		}
-		return r.addrsReply(req, q, v4, v6, r.opt.AnswerTTL), "hosts"
+		return r.addrsReply(req, q, v4, v6, r.opt.AnswerTTL), "hosts", ""
 	case ActNXDomain:
 		m := rcode(req, dns.RcodeNameError)
 		m.Ns = []dns.RR{fakeSOA(q.Name)}
-		return m, "nxdomain"
+		return m, "nxdomain", ""
 	case ActProxy:
 		if !r.access.ProxyAllowed(c.IP) {
 			break
@@ -168,15 +172,15 @@ func (r *Resolver) resolveIN(ctx context.Context, req *dns.Msg, q dns.Question, 
 					r.isolate(ctx, c.IP, name)
 				}
 			}
-			return r.addrReply(req, q, r.opt.IPv4, v6, ttl), "proxy"
+			return r.addrReply(req, q, r.opt.IPv4, v6, ttl), "proxy", ""
 		case dns.TypeHTTPS, dns.TypeSVCB:
 
-			return nodata(req, q.Name, r.opt.AnswerTTL), "proxy"
+			return nodata(req, q.Name, r.opt.AnswerTTL), "proxy", ""
 		}
 	case ActBlock:
 		r.stats.Blocked.Add(1)
 		zero4, zero6 := netip.IPv4Unspecified(), netip.IPv6Unspecified()
-		return r.addrReply(req, q, zero4, zero6, r.opt.BlockTTL), "block"
+		return r.addrReply(req, q, zero4, zero6, r.opt.BlockTTL), "block", ""
 	}
 	return r.forward(ctx, req, q, name, c)
 }
@@ -197,7 +201,7 @@ func (r *Resolver) ecsPrefix(ip netip.Addr) netip.Prefix {
 	return p
 }
 
-func (r *Resolver) forward(ctx context.Context, req *dns.Msg, q dns.Question, name string, c Client) (*dns.Msg, string) {
+func (r *Resolver) forward(ctx context.Context, req *dns.Msg, q dns.Question, name string, c Client) (*dns.Msg, string, string) {
 	r.stats.Forwarded.Add(1)
 	k := cacheKey{name: name, qtype: q.Qtype, cd: req.CheckingDisabled, ecs: r.ecsPrefix(c.IP)}
 	if o := req.IsEdns0(); o != nil {
@@ -209,26 +213,31 @@ func (r *Resolver) forward(ctx context.Context, req *dns.Msg, q dns.Question, na
 		if r.opt.Prefetch {
 			r.maybePrefetch(k, e)
 		}
-		return floorTTL(reply(req, e.msg, e.age(time.Now()), 0), r.opt.ClientTTL), "cache"
+		return floorTTL(reply(req, e.msg, e.age(time.Now()), 0), r.opt.ClientTTL), "cache", e.source
 	}
 	if e != nil && r.opt.Optimistic > 0 && r.cache.expiredFor(e) < r.opt.Optimistic {
 		r.stats.StaleServed.Add(1)
 		r.refresh(k, e)
-		return reply(req, e.msg, 0, optimisticTTL), "optimistic"
+		return reply(req, e.msg, 0, optimisticTTL), "optimistic", e.source
 	}
-	m, err := r.fetch(ctx, k)
+	m, source, err := r.fetch(ctx, k)
 	if err == nil && m != nil {
-		return floorTTL(reply(req, m, 0, 0), r.opt.ClientTTL), "forward"
+		return floorTTL(reply(req, m, 0, 0), r.opt.ClientTTL), "forward", source
 	}
 	r.stats.UpstreamErrs.Add(1)
 	if e != nil && r.opt.ServeStale {
 		r.stats.StaleServed.Add(1)
-		return reply(req, e.msg, 0, 30), "stale"
+		return reply(req, e.msg, 0, 30), "stale", e.source
 	}
-	return rcode(req, dns.RcodeServerFailure), "error"
+	return rcode(req, dns.RcodeServerFailure), "error", ""
 }
 
-func (r *Resolver) fetch(ctx context.Context, k cacheKey) (*dns.Msg, error) {
+type fetchResult struct {
+	msg    *dns.Msg
+	source string
+}
+
+func (r *Resolver) fetch(ctx context.Context, k cacheKey) (*dns.Msg, string, error) {
 	sfKey := k.name + "|" + strconv.Itoa(int(k.qtype)) + "|" + k.ecs.String() + "|" + strconv.FormatBool(k.do) + strconv.FormatBool(k.cd)
 	v, err, _ := r.sf.Do(sfKey, func() (any, error) {
 		q := new(dns.Msg)
@@ -251,22 +260,24 @@ func (r *Resolver) fetch(ctx context.Context, k cacheKey) (*dns.Msg, error) {
 			o.Option = append(o.Option, sub)
 		}
 
-		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.up.timeout*2)
+		up := r.up.Load()
+		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), up.timeout*2)
 		defer cancel()
-		m, err := r.up.Exchange(uctx, q)
+		m, source, err := up.Exchange(uctx, q)
 		if err != nil {
 			return nil, err
 		}
 		if m.Rcode != dns.RcodeSuccess && m.Rcode != dns.RcodeNameError {
-			return m, errors.New(dns.RcodeToString[m.Rcode])
+			return fetchResult{msg: m, source: source}, errors.New(dns.RcodeToString[m.Rcode])
 		}
-		r.cache.Set(k, m)
-		return m, nil
+		r.cache.Set(k, m, source)
+		return fetchResult{msg: m, source: source}, nil
 	})
 	if v == nil {
-		return nil, err
+		return nil, "", err
 	}
-	return v.(*dns.Msg), err
+	fr := v.(fetchResult)
+	return fr.msg, fr.source, err
 }
 
 func (r *Resolver) maybePrefetch(k cacheKey, e *cacheEntry) {
@@ -284,9 +295,10 @@ func (r *Resolver) refresh(k cacheKey, e *cacheEntry) {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), r.up.timeout*2)
+		up := r.up.Load()
+		ctx, cancel := context.WithTimeout(context.Background(), up.timeout*2)
 		defer cancel()
-		_, _ = r.fetch(ctx, k)
+		_, _, _ = r.fetch(ctx, k)
 		e.fetching.Store(false)
 	}()
 }
@@ -315,7 +327,7 @@ func (r *Resolver) LookupNetIP(ctx context.Context, host string, want6 bool) ([]
 				m = e.msg
 				r.refresh(k, e)
 			default:
-				if m, err = r.fetch(ctx, k); err != nil && e != nil {
+				if m, _, err = r.fetch(ctx, k); err != nil && e != nil {
 					m, err = e.msg, nil
 				}
 			}
@@ -360,7 +372,7 @@ func addrsFrom(m *dns.Msg) []netip.Addr {
 	return out
 }
 
-func (r *Resolver) log(start time.Time, c Client, name string, qtype uint16, action string, m *dns.Msg) {
+func (r *Resolver) log(start time.Time, c Client, name string, qtype uint16, action, source string, m *dns.Msg) {
 	l := r.stats.Log()
 	if l == nil {
 		return
@@ -372,6 +384,7 @@ func (r *Resolver) log(start time.Time, c Client, name string, qtype uint16, act
 		Name:     name,
 		Type:     dns.TypeToString[qtype],
 		Action:   action,
+		Source:   source,
 		Duration: float64(time.Since(start).Microseconds()) / 1000,
 	}
 	if m != nil {
