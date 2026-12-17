@@ -421,7 +421,9 @@ func (a *App) effectiveUpstream() effectiveUpstream {
 		timeout:      base.timeout,
 		source:       "config",
 	}
-	if d := a.store.Get(); d.Upstream != nil {
+	if d := a.store.Get(); d.UpstreamInvalid != "" {
+		res.invalid = d.UpstreamInvalid
+	} else if d.Upstream != nil {
 		if err := dnsx.ValidateUpstreams(d.Upstream.Servers, d.Upstream.Fallback); err != nil {
 			res.invalid = err.Error()
 		} else {
@@ -491,6 +493,7 @@ func (a *App) ResetUpstreams() error {
 	defer a.upM.Unlock()
 	if _, err := a.store.Update(func(d *state.Data) error {
 		d.Upstream = nil
+		d.UpstreamInvalid = ""
 		return nil
 	}); err != nil {
 		return err

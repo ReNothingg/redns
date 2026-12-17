@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -95,8 +96,31 @@ func TestInvalidOverrideIgnored(t *testing.T) {
 	}
 }
 
-func TestSetBaseUpstreamKeepsOverrideAndUpdatesTimeout(t *testing.T) {
-	a := testApp(t, []string{"8.8.8.8"}, 2500*time.Millisecond)
+func TestMalformedOverrideIgnored(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, []byte(`{"tokens":[],"revoked":[],"bans":[],"upstream":{"servers":"8.8.8.8"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := state.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	up, err := dnsx.NewUpstream([]string{"8.8.8.8"}, nil, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := &App{
+		store: st,
+		res:   dnsx.NewResolver(dnsx.Options{}, nil, nil, up, nil, stats.New(0), nil),
+	}
+	a.upBase.Store(&upstreamBase{servers: []string{"8.8.8.8"}, timeout: time.Second})
+	v := a.Upstreams()
+	if v.Source != "config" || v.OverrideInvalid == "" || !slices.Equal(v.Servers, []string{"8.8.8.8"}) {
+		t.Fatalf("view = %+v", v)
+	}
+}
+
+func TestSetBaseUpstreamKeepsOverrideAndUpdatesTimeout(t *testing.T) {	a := testApp(t, []string{"8.8.8.8"}, 2500*time.Millisecond)
 	if err := a.SetUpstreams([]string{"1.1.1.1"}, nil); err != nil {
 		t.Fatal(err)
 	}

@@ -30,12 +30,13 @@ type UpstreamOverride struct {
 }
 
 type Data struct {
-	Tokens      []Token           `json:"tokens"`
-	Revoked     []string          `json:"revoked"`
-	Bans        []Ban             `json:"bans"`
-	StrictProxy *bool             `json:"strict_proxy,omitempty"`
-	Upstream    *UpstreamOverride `json:"upstream,omitempty"`
-	Locks       map[string]string `json:"locks,omitempty"`
+	Tokens          []Token           `json:"tokens"`
+	Revoked         []string          `json:"revoked"`
+	Bans            []Ban             `json:"bans"`
+	StrictProxy     *bool             `json:"strict_proxy,omitempty"`
+	Upstream        *UpstreamOverride `json:"upstream,omitempty"`
+	UpstreamInvalid string            `json:"-"`
+	Locks           map[string]string `json:"locks,omitempty"`
 }
 
 type Store struct {
@@ -53,8 +54,23 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := json.Unmarshal(raw, &s.d); err != nil {
+	type dataJSON Data
+	var aux struct {
+		*dataJSON
+		Upstream json.RawMessage `json:"upstream,omitempty"`
+	}
+	aux.dataJSON = (*dataJSON)(&s.d)
+	if err := json.Unmarshal(raw, &aux); err != nil {
 		return nil, err
+	}
+	if len(aux.Upstream) > 0 && string(aux.Upstream) != "null" {
+		var ov UpstreamOverride
+		if err := json.Unmarshal(aux.Upstream, &ov); err != nil {
+			s.d.Upstream = nil
+			s.d.UpstreamInvalid = "поле upstream в state.json некорректно: " + err.Error()
+		} else {
+			s.d.Upstream = &ov
+		}
 	}
 	return s, nil
 }
@@ -71,6 +87,9 @@ func (s *Store) Update(fn func(*Data) error) (Data, error) {
 	next := clone(s.d)
 	if err := fn(&next); err != nil {
 		return clone(s.d), err
+	}
+	if next.Upstream != nil {
+		next.UpstreamInvalid = ""
 	}
 	if err := s.save(next); err != nil {
 		return clone(s.d), err
@@ -114,9 +133,10 @@ func (s *Store) save(d Data) error {
 
 func clone(d Data) Data {
 	out := Data{
-		Tokens:  append([]Token(nil), d.Tokens...),
-		Revoked: append([]string(nil), d.Revoked...),
-		Bans:    append([]Ban(nil), d.Bans...),
+		Tokens:          append([]Token(nil), d.Tokens...),
+		Revoked:         append([]string(nil), d.Revoked...),
+		Bans:            append([]Ban(nil), d.Bans...),
+		UpstreamInvalid: d.UpstreamInvalid,
 	}
 	if d.StrictProxy != nil {
 		v := *d.StrictProxy

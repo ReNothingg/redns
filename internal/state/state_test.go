@@ -61,3 +61,46 @@ func TestCloneCopiesUpstream(t *testing.T) {
 		t.Fatalf("store mutated through clone: %+v", again.Upstream)
 	}
 }
+
+func TestMalformedUpstreamTolerated(t *testing.T) {
+	cases := []string{
+		`{"upstream":{"servers":"8.8.8.8"}}`,
+		`{"upstream":[]}`,
+		`{"upstream":{"fallback":"9.9.9.9"}}`,
+	}
+	for _, raw := range cases {
+		path := filepath.Join(t.TempDir(), "state.json")
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		s, err := Open(path)
+		if err != nil {
+			t.Fatalf("open %s: %v", raw, err)
+		}
+		d := s.Get()
+		if d.Upstream != nil || d.UpstreamInvalid == "" {
+			t.Fatalf("%s: data = %+v", raw, d)
+		}
+	}
+}
+
+func TestMalformedUpstreamClearedBySave(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, []byte(`{"tokens":[],"revoked":[],"bans":[],"upstream":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Update(func(d *Data) error {
+		d.Upstream = &UpstreamOverride{Servers: []string{"1.1.1.1"}, Fallback: []string{}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d := s.Get()
+	if d.UpstreamInvalid != "" || d.Upstream == nil || d.Upstream.Servers[0] != "1.1.1.1" {
+		t.Fatalf("data = %+v", d)
+	}
+}
