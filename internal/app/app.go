@@ -57,6 +57,10 @@ type App struct {
 	infos   atomic.Pointer[[]ListInfo]
 	reloadM sync.Mutex
 
+	base     []loaded
+	polCfg   *config.Config
+	blockCfg config.Block
+
 	upBase atomic.Pointer[upstreamBase]
 	upM    sync.Mutex
 
@@ -119,10 +123,14 @@ func New(ctx context.Context, cfg *config.Config, version string) (*App, error) 
 	a.fp = dnsx.NewFingerprints()
 	a.fetcher = lists.NewFetcher(cfg.Resolve(cfg.Lists.CacheDir))
 
-	pol, infos, err := BuildPolicy(ctx, cfg, a.fetcher)
+	a.polCfg = cfg
+	a.blockCfg = cfg.Block
+	base, err := loadBase(ctx, cfg, a.fetcher)
 	if err != nil {
 		return nil, err
 	}
+	a.base = base
+	pol, infos := assemblePolicy(cfg, base, a.effectiveBlock())
 	a.infos.Store(&infos)
 
 	a.upBase.Store(&upstreamBase{
@@ -375,10 +383,14 @@ func (a *App) Reload(ctx context.Context) error {
 	merged.Proxy.Isolate = cfg.Proxy.Isolate
 	merged.Block = cfg.Block
 	merged.Hosts = cfg.Hosts
-	pol, infos, err := BuildPolicy(ctx, &merged, a.fetcher)
+	base, err := loadBase(ctx, &merged, a.fetcher)
 	if err != nil {
 		return err
 	}
+	a.base = base
+	a.polCfg = &merged
+	a.blockCfg = cfg.Block
+	pol, infos := assemblePolicy(&merged, base, a.effectiveBlock())
 	accCfg := cfg.Access
 	a.accCfg.Store(&accCfg)
 	hash := cfg.Admin.PasswordHash
@@ -394,6 +406,25 @@ func (a *App) Reload(ctx context.Context) error {
 	}
 	a.audit.Info("Конфиг перечитан", "", "")
 	slog.Info("reloaded", "proxy_rules", pol.Proxy.Len(), "block_rules", pol.Block.Len(), "tokens", len(cfg.Access.Tokens))
+	return nil
+}
+
+func (a *App) effectiveBlock() effectiveBlock {
+	allow := inlineAllow(a.blockCfg)
+	return effectiveBlock{
+		enabled:       a.blockCfg.Enabled,
+		allow:         allow,
+		domains:       []string{},
+		source:        "config",
+		configEnabled: a.blockCfg.Enabled,
+		configAllow:   allow,
+	}
+}
+
+func (a *App) applyBlockLocked() error {
+	pol, infos := assemblePolicy(a.polCfg, a.base, a.effectiveBlock())
+	a.res.SetPolicy(pol)
+	a.infos.Store(&infos)
 	return nil
 }
 
