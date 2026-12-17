@@ -518,8 +518,8 @@ func cmdAdmin(cmd string, args []string) error {
 					if !e.Time.After(lastTime) {
 						continue
 					}
-					fmt.Printf("%s  %-15s %-4s %-8s %-6s %-40s %s %s\n", e.Time.Format("15:04:05"), e.Client, e.Proto,
-						e.Action, e.Type, e.Name, e.Rcode, e.Answer)
+					fmt.Printf("%s  %-15s %-4s %-8s %-6s %-40s %-8s %-12s %s\n", e.Time.Format("15:04:05"), e.Client, e.Proto,
+						e.Action, e.Type, e.Name, e.Rcode, e.Source, e.Answer)
 					lastTime = e.Time
 				}
 				lastSeq = v.Seq

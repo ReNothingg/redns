@@ -2,7 +2,9 @@ package lists
 
 import (
 	"bufio"
+	"fmt"
 	"io"
+	"net/netip"
 	"regexp"
 	"strings"
 )
@@ -108,6 +110,18 @@ func Normalize(name string) string {
 		}
 	}
 	return name
+}
+
+// ParseDomain разбирает одну запись домена для списков из админки.
+func ParseDomain(s string) (string, error) {
+	rules := ParseLine(strings.TrimSpace(s))
+	if len(rules) == 1 && !rules[0].Exception && (rules[0].Kind == Suffix || rules[0].Kind == Exact) {
+		if _, err := netip.ParseAddr(rules[0].Value); err == nil {
+			return "", fmt.Errorf("некорректный домен: %q", s)
+		}
+		return rules[0].Value, nil
+	}
+	return "", fmt.Errorf("некорректный домен: %q", s)
 }
 
 func Parse(rd io.Reader, fn func(Rule)) error {
