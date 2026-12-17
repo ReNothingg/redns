@@ -29,6 +29,12 @@ type UpstreamOverride struct {
 	Fallback []string `json:"fallback"`
 }
 
+type BlockOverride struct {
+	Enabled bool     `json:"enabled"`
+	Allow   []string `json:"allow"`
+	Domains []string `json:"domains"`
+}
+
 type Data struct {
 	Tokens          []Token           `json:"tokens"`
 	Revoked         []string          `json:"revoked"`
@@ -36,6 +42,8 @@ type Data struct {
 	StrictProxy     *bool             `json:"strict_proxy,omitempty"`
 	Upstream        *UpstreamOverride `json:"upstream,omitempty"`
 	UpstreamInvalid string            `json:"-"`
+	Block           *BlockOverride    `json:"block,omitempty"`
+	BlockInvalid    string            `json:"-"`
 	Locks           map[string]string `json:"locks,omitempty"`
 }
 
@@ -58,6 +66,7 @@ func Open(path string) (*Store, error) {
 	var aux struct {
 		*dataJSON
 		Upstream json.RawMessage `json:"upstream,omitempty"`
+		Block    json.RawMessage `json:"block,omitempty"`
 	}
 	aux.dataJSON = (*dataJSON)(&s.d)
 	if err := json.Unmarshal(raw, &aux); err != nil {
@@ -70,6 +79,15 @@ func Open(path string) (*Store, error) {
 			s.d.UpstreamInvalid = "поле upstream в state.json некорректно: " + err.Error()
 		} else {
 			s.d.Upstream = &ov
+		}
+	}
+	if len(aux.Block) > 0 && string(aux.Block) != "null" {
+		var ov BlockOverride
+		if err := json.Unmarshal(aux.Block, &ov); err != nil {
+			s.d.Block = nil
+			s.d.BlockInvalid = "поле block в state.json некорректно: " + err.Error()
+		} else {
+			s.d.Block = &ov
 		}
 	}
 	return s, nil
@@ -90,6 +108,9 @@ func (s *Store) Update(fn func(*Data) error) (Data, error) {
 	}
 	if next.Upstream != nil {
 		next.UpstreamInvalid = ""
+	}
+	if next.Block != nil {
+		next.BlockInvalid = ""
 	}
 	if err := s.save(next); err != nil {
 		return clone(s.d), err
@@ -137,6 +158,7 @@ func clone(d Data) Data {
 		Revoked:         append([]string(nil), d.Revoked...),
 		Bans:            append([]Ban(nil), d.Bans...),
 		UpstreamInvalid: d.UpstreamInvalid,
+		BlockInvalid:    d.BlockInvalid,
 	}
 	if d.StrictProxy != nil {
 		v := *d.StrictProxy
@@ -148,11 +170,27 @@ func clone(d Data) Data {
 			Fallback: append([]string(nil), d.Upstream.Fallback...),
 		}
 	}
+	if d.Block != nil {
+		out.Block = &BlockOverride{
+			Enabled: d.Block.Enabled,
+			Allow:   copyStrings(d.Block.Allow),
+			Domains: copyStrings(d.Block.Domains),
+		}
+	}
 	if d.Locks != nil {
 		out.Locks = make(map[string]string, len(d.Locks))
 		for k, v := range d.Locks {
 			out.Locks[k] = v
 		}
 	}
+	return out
+}
+
+func copyStrings(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
 	return out
 }
