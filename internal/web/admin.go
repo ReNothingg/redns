@@ -214,6 +214,10 @@ func (a *admin) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
 		"bans/remove":          {http.MethodPost, a.unban},
 		"kick":                 {http.MethodPost, a.kick},
 		"settings":             {http.MethodPost, a.settings},
+		"upstreams":            {http.MethodGet, a.upstreams},
+		"upstreams/save":       {http.MethodPost, a.saveUpstreams},
+		"upstreams/reset":      {http.MethodPost, a.resetUpstreams},
+		"upstreams/test":       {http.MethodPost, a.testUpstream},
 		"log":                  {http.MethodGet, a.log},
 		"conns":                {http.MethodGet, a.conns},
 		"audit":                {http.MethodGet, a.auditLog},
@@ -888,6 +892,84 @@ func (a *admin) settings(rw http.ResponseWriter, r *http.Request) {
 		a.record(r, false, "Прокси только для своих: выключено", "")
 	}
 	writeJSON(rw, map[string]bool{"ok": true, "strict": a.w.o.Access.Strict()})
+}
+
+func (a *admin) upstreams(rw http.ResponseWriter, r *http.Request) {
+	if a.w.o.Upstreams == nil {
+		http.Error(rw, "upstreams unavailable", http.StatusNotFound)
+		return
+	}
+	writeJSON(rw, a.w.o.Upstreams())
+}
+
+func upstreamDetail(servers, fallback []string) string {
+	detail := "основные: " + strings.Join(servers, ", ")
+	if len(fallback) > 0 {
+		detail += " · резервные: " + strings.Join(fallback, ", ")
+	}
+	return detail
+}
+
+func (a *admin) saveUpstreams(rw http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Servers  []string `json:"servers"`
+		Fallback []string `json:"fallback"`
+	}
+	if err := decode(r, &body); err != nil {
+		http.Error(rw, "bad request", http.StatusBadRequest)
+		return
+	}
+	if a.w.o.SetUpstreams == nil || a.w.o.Upstreams == nil {
+		http.Error(rw, "upstreams unavailable", http.StatusNotFound)
+		return
+	}
+	if err := a.w.o.SetUpstreams(body.Servers, body.Fallback); err != nil {
+		http.Error(rw, err.Error(), http.StatusBadRequest)
+		return
+	}
+	view := a.w.o.Upstreams()
+	a.record(r, false, "Upstream изменён", upstreamDetail(view.Servers, view.Fallback))
+	writeJSON(rw, view)
+}
+
+func (a *admin) resetUpstreams(rw http.ResponseWriter, r *http.Request) {
+	if a.w.o.ResetUpstreams == nil || a.w.o.Upstreams == nil {
+		http.Error(rw, "upstreams unavailable", http.StatusNotFound)
+		return
+	}
+	if err := a.w.o.ResetUpstreams(); err != nil {
+		http.Error(rw, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	a.record(r, false, "Upstream сброшен к конфигу", "")
+	writeJSON(rw, a.w.o.Upstreams())
+}
+
+func (a *admin) testUpstream(rw http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Server string `json:"server"`
+	}
+	if err := decode(r, &body); err != nil {
+		http.Error(rw, "bad request", http.StatusBadRequest)
+		return
+	}
+	if a.w.o.ProbeUpstream == nil {
+		http.Error(rw, "upstreams unavailable", http.StatusNotFound)
+		return
+	}
+	type probeResp struct {
+		OK     bool   `json:"ok"`
+		Source string `json:"source,omitempty"`
+		Rcode  string `json:"rcode,omitempty"`
+		MS     int64  `json:"ms"`
+		Error  string `json:"error,omitempty"`
+	}
+	res, err := a.w.o.ProbeUpstream(r.Context(), body.Server)
+	if err != nil {
+		writeJSON(rw, probeResp{OK: false, Error: err.Error()})
+		return
+	}
+	writeJSON(rw, probeResp{OK: res.Rcode == "NOERROR", Source: res.Source, Rcode: res.Rcode, MS: res.MS})
 }
 
 func (a *admin) log(rw http.ResponseWriter, r *http.Request) {
