@@ -1,9 +1,11 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -65,8 +67,10 @@ func TestAdminSaveUpstreams(t *testing.T) {
 	}
 
 	bad := testAdmin(t, Options{
-		Upstreams:    func() UpstreamView { return view },
-		SetUpstreams: func(servers, fallback []string) error { return errors.New(`сервер "8.8.8": некорректный IP`) },
+		Upstreams: func() UpstreamView { return view },
+		SetUpstreams: func(servers, fallback []string) error {
+			return errors.New(`сервер "8.8.8": некорректный IP`)
+		},
 	})
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/admin/api/upstreams/save", strings.NewReader(`{"servers":["8.8.8"],"fallback":[]}`))
@@ -181,8 +185,10 @@ func TestAdminSaveBlock(t *testing.T) {
 	}
 
 	bad := testAdmin(t, Options{
-		Block:    func() BlockView { return view },
-		SetBlock: func(bool, []string, []string) error { return errors.New("некорректный домен: \"bad\"") },
+		Block: func() BlockView { return view },
+		SetBlock: func(bool, []string, []string) error {
+			return errors.New("некорректный домен: \"bad\"")
+		},
 	})
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/admin/api/block/save", strings.NewReader(`{"enabled":true,"allow":["bad"],"domains":[]}`))
@@ -202,5 +208,36 @@ func TestAdminResetBlock(t *testing.T) {
 	a.resetBlock(rec, httptest.NewRequest(http.MethodPost, "/admin/api/block/reset", nil))
 	if rec.Code != http.StatusOK || !called {
 		t.Fatalf("code=%d called=%v", rec.Code, called)
+	}
+}
+
+func TestAdminSaveBlockLargePayload(t *testing.T) {
+	var gotAllow []string
+	a := testAdmin(t, Options{
+		Block: func() BlockView { return BlockView{Source: "admin"} },
+		SetBlock: func(_ bool, allow, _ []string) error {
+			gotAllow = allow
+			return nil
+		},
+	})
+	allow := make([]string, 1000)
+	for i := range allow {
+		allow[i] = fmt.Sprintf("d%d.example.com", i)
+	}
+	raw, err := json.Marshal(map[string]any{"enabled": true, "allow": allow, "domains": []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) <= 8192 {
+		t.Fatalf("payload too small to exercise limit: %d", len(raw))
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/admin/api/block/save", bytes.NewReader(raw))
+	a.saveBlock(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if len(gotAllow) != 1000 {
+		t.Fatalf("allow len = %d", len(gotAllow))
 	}
 }

@@ -544,7 +544,11 @@ func (a *admin) setupURL(tok string) string {
 }
 
 func decode(r *http.Request, v any) error {
-	return json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(v)
+	return decodeLimit(r, v, 8192)
+}
+
+func decodeLimit(r *http.Request, v any, limit int64) error {
+	return json.NewDecoder(io.LimitReader(r.Body, limit)).Decode(v)
 }
 
 func (a *admin) update(rw http.ResponseWriter, fn func(*state.Data) error) bool {
@@ -971,7 +975,7 @@ func (a *admin) saveBlock(rw http.ResponseWriter, r *http.Request) {
 		Allow   []string `json:"allow"`
 		Domains []string `json:"domains"`
 	}
-	if err := decode(r, &body); err != nil {
+	if err := decodeLimit(r, &body, 1<<20); err != nil {
 		http.Error(rw, "bad request", http.StatusBadRequest)
 		return
 	}
