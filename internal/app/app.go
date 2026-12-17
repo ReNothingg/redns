@@ -411,7 +411,7 @@ func (a *App) Reload(ctx context.Context) error {
 
 func (a *App) effectiveBlock() effectiveBlock {
 	allow := inlineAllow(a.blockCfg)
-	return effectiveBlock{
+	eff := effectiveBlock{
 		enabled:       a.blockCfg.Enabled,
 		allow:         allow,
 		domains:       []string{},
@@ -419,6 +419,79 @@ func (a *App) effectiveBlock() effectiveBlock {
 		configEnabled: a.blockCfg.Enabled,
 		configAllow:   allow,
 	}
+	d := a.store.Get()
+	if d.BlockInvalid != "" {
+		eff.invalid = d.BlockInvalid
+		return eff
+	}
+	if d.Block == nil {
+		return eff
+	}
+	ovAllow, err := normalizeDomains(d.Block.Allow)
+	if err != nil {
+		eff.invalid = "сохранённые в админке правила блокировки некорректны: " + err.Error()
+		return eff
+	}
+	ovDomains, err := normalizeDomains(d.Block.Domains)
+	if err != nil {
+		eff.invalid = "сохранённые в админке правила блокировки некорректны: " + err.Error()
+		return eff
+	}
+	eff.enabled = d.Block.Enabled
+	eff.allow = ovAllow
+	eff.domains = ovDomains
+	eff.source = "admin"
+	eff.invalid = ""
+	return eff
+}
+
+func (a *App) Block() web.BlockView {
+	a.reloadM.Lock()
+	defer a.reloadM.Unlock()
+	eff := a.effectiveBlock()
+	return web.BlockView{
+		Enabled:         eff.enabled,
+		Allow:           append([]string{}, eff.allow...),
+		Domains:         append([]string{}, eff.domains...),
+		Source:          eff.source,
+		ConfigEnabled:   eff.configEnabled,
+		ConfigAllow:     append([]string{}, eff.configAllow...),
+		OverrideInvalid: eff.invalid,
+	}
+}
+
+func (a *App) SetBlock(enabled bool, allow, domains []string) error {
+	a.reloadM.Lock()
+	defer a.reloadM.Unlock()
+	allow, err := normalizeDomains(allow)
+	if err != nil {
+		return err
+	}
+	domains, err = normalizeDomains(domains)
+	if err != nil {
+		return err
+	}
+	if _, err := a.store.Update(func(d *state.Data) error {
+		d.Block = &state.BlockOverride{Enabled: enabled, Allow: allow, Domains: domains}
+		d.BlockInvalid = ""
+		return nil
+	}); err != nil {
+		return err
+	}
+	return a.applyBlockLocked()
+}
+
+func (a *App) ResetBlock() error {
+	a.reloadM.Lock()
+	defer a.reloadM.Unlock()
+	if _, err := a.store.Update(func(d *state.Data) error {
+		d.Block = nil
+		d.BlockInvalid = ""
+		return nil
+	}); err != nil {
+		return err
+	}
+	return a.applyBlockLocked()
 }
 
 func (a *App) applyBlockLocked() error {

@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -53,6 +54,30 @@ func inlineAllow(b config.Block) []string {
 		}
 	}
 	return out
+}
+
+func normalizeDomains(in []string) ([]string, error) {
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		d, err := lists.ParseDomain(s)
+		if err != nil {
+			return nil, err
+		}
+		if seen[d] {
+			continue
+		}
+		seen[d] = true
+		out = append(out, d)
+		if len(out) > 1000 {
+			return nil, errors.New("слишком много доменов: максимум 1000")
+		}
+	}
+	return out, nil
 }
 
 func configEffectiveBlock(cfg *config.Config) effectiveBlock {

@@ -43,6 +43,16 @@ type UpstreamView struct {
 	OverrideInvalid string   `json:"override_invalid,omitempty"`
 }
 
+type BlockView struct {
+	Enabled         bool     `json:"enabled"`
+	Allow           []string `json:"allow"`
+	Domains         []string `json:"domains"`
+	Source          string   `json:"source"`
+	ConfigEnabled   bool     `json:"config_enabled"`
+	ConfigAllow     []string `json:"config_allow"`
+	OverrideInvalid string   `json:"override_invalid,omitempty"`
+}
+
 type Options struct {
 	Host           string
 	IPv4, IPv6     string
