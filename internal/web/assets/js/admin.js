@@ -11,7 +11,9 @@
     prev = null,
     lastClients = [],
     upDirty = false,
-    upView = null;
+    upView = null,
+    blkDirty = false,
+    blkView = null;
 
   function el(tag, cls, text) {
     var e = document.createElement(tag);
@@ -163,6 +165,7 @@
     if (v === "settings") {
       loadSessions();
       loadUpstreams();
+      loadBlock();
     }
     window.scrollTo(0, 0);
   }
@@ -1325,6 +1328,135 @@
   $("up-reset").addEventListener("click", function () {
     if (!confirm("Вернуть серверы из config.yaml?")) return;
     api("POST", "upstreams/reset").then(renderUpstreams).catch(fail);
+  });
+
+  function blkMarkDirty() {
+    blkDirty = true;
+    $("blk-save").disabled = false;
+    $("blk-error").classList.add("hidden");
+  }
+
+  function blkRow(value) {
+    var input = el("input", "input mono");
+    input.value = value || "";
+    input.addEventListener("input", blkMarkDirty);
+    var rm = el("button", "btn sm ghost", "×");
+    rm.type = "button";
+    rm.setAttribute("aria-label", "Удалить домен");
+    rm.addEventListener("click", function () {
+      row.remove();
+      blkMarkDirty();
+    });
+    var row = add(el("div", "up-row"), input, rm);
+    return row;
+  }
+
+  function blkCollect(id) {
+    var out = [];
+    $(id)
+      .querySelectorAll("input")
+      .forEach(function (inp) {
+        var v = inp.value.trim();
+        if (v) out.push(v);
+      });
+    return out;
+  }
+
+  function blkAdd(id, inputId) {
+    var field = $(inputId);
+    var v = field.value.trim();
+    if (!v) return;
+    $(id).appendChild(blkRow(v));
+    field.value = "";
+    blkMarkDirty();
+    field.focus();
+  }
+
+  function renderBlock(v) {
+    blkView = v;
+    $("blk-enabled").setAttribute("aria-checked", String(!!v.enabled));
+    var cfgSummary = v.config_enabled ? "включена" : "выключена";
+    if (v.config_allow && v.config_allow.length)
+      cfgSummary += ", исключения: " + v.config_allow.join(", ");
+    $("blk-status").textContent =
+      v.source === "admin"
+        ? "Изменено в админке · в config.yaml: " + cfgSummary
+        : "Используется config.yaml";
+    var inv = $("blk-invalid");
+    if (v.override_invalid) {
+      inv.textContent =
+        "Сохранённые в админке настройки невалидны и не используются: " +
+        v.override_invalid +
+        ". Сейчас работают настройки из config.yaml.";
+      inv.classList.remove("hidden");
+    } else {
+      inv.classList.add("hidden");
+    }
+    $("blk-reset").classList.toggle(
+      "hidden",
+      !(v.source === "admin" || v.override_invalid),
+    );
+    var a = $("blk-allow"),
+      d = $("blk-domains");
+    a.textContent = "";
+    d.textContent = "";
+    (v.allow || []).forEach(function (x) {
+      a.appendChild(blkRow(x));
+    });
+    (v.domains || []).forEach(function (x) {
+      d.appendChild(blkRow(x));
+    });
+    $("blk-error").classList.add("hidden");
+    blkDirty = false;
+    $("blk-save").disabled = true;
+  }
+
+  function loadBlock() {
+    api("GET", "block").then(renderBlock).catch(quiet);
+  }
+
+  $("blk-enabled").addEventListener("click", function () {
+    var next = $("blk-enabled").getAttribute("aria-checked") !== "true";
+    $("blk-enabled").setAttribute("aria-checked", String(next));
+    blkMarkDirty();
+  });
+  $("blk-allow-add").addEventListener("click", function () {
+    blkAdd("blk-allow", "blk-allow-new");
+  });
+  $("blk-domains-add").addEventListener("click", function () {
+    blkAdd("blk-domains", "blk-domains-new");
+  });
+  $("blk-allow-new").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      blkAdd("blk-allow", "blk-allow-new");
+    }
+  });
+  $("blk-domains-new").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      blkAdd("blk-domains", "blk-domains-new");
+    }
+  });
+  $("blk-save").addEventListener("click", function () {
+    var err = $("blk-error");
+    err.classList.add("hidden");
+    $("blk-save").disabled = true;
+    api("POST", "block/save", {
+      enabled: $("blk-enabled").getAttribute("aria-checked") === "true",
+      allow: blkCollect("blk-allow"),
+      domains: blkCollect("blk-domains"),
+    })
+      .then(renderBlock)
+      .catch(function (e) {
+        $("blk-save").disabled = false;
+        err.textContent = e.message;
+        err.classList.remove("hidden");
+      });
+  });
+  $("blk-reset").addEventListener("click", function () {
+    if (!confirm("Вернуть настройки блокировки из config.yaml?")) return;
+    api("POST", "block/reset").then(renderBlock).catch(fail);
   });
   $("end-others").addEventListener("click", function () {
     if (!confirm("Выкинуть из админки все остальные браузеры?")) return;
