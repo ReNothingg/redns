@@ -71,6 +71,7 @@ func TestSourceName(t *testing.T) {
 		{"tls://dns.google", "tls://dns.google"},
 		{"tls://dns.google:8853", "tls://dns.google:8853"},
 		{"https://dns.example/dns-query", "https://dns.example/dns-query"},
+		{"https://user:secret@dns.example/dns-query?token=abc#frag", "https://dns.example/dns-query"},
 	}
 	for _, c := range cases {
 		e, err := parseUpstream(c.in, time.Second)
@@ -104,7 +105,7 @@ func TestValidateUpstream(t *testing.T) {
 		"ftp://8.8.8.8", "tls://", "tls://1.1.1.1", "tls://2001:4860:4860::8888",
 		"tls://dns.google#", "tls://bad_host",
 		"https://", "http://dns.google/dns-query", "https://dns.google:99999/q",
-		"https://dns google/dns-query",
+		"https://dns google/dns-query", "https://user:pass@dns.google/dns-query",
 	}
 	for _, s := range valid {
 		if err := ValidateUpstream(s); err != nil {

@@ -189,6 +189,15 @@ func sourceName(e exchanger) string {
 		if h, p, err := net.SplitHostPort(v.addr); err == nil && p == "853" {
 			return "tls://" + h
 		}
+	case *dohUpstream:
+		u, err := url.Parse(v.url)
+		if err != nil {
+			return v.url
+		}
+		u.User = nil
+		u.RawQuery = ""
+		u.Fragment = ""
+		return u.String()
 	}
 	return e.String()
 }
@@ -295,6 +304,9 @@ func validateUpstreamRaw(server string) error {
 		u, err := url.Parse(server)
 		if err != nil || u.Scheme != "https" || u.Host == "" {
 			return errors.New("некорректный URL")
+		}
+		if u.User != nil {
+			return errors.New("учётные данные в URL не допускаются")
 		}
 		if err := validateHost(u.Hostname()); err != nil {
 			return err
