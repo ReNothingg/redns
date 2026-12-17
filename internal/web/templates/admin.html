@@ -264,6 +264,67 @@
               </div>
             </div>
             <div class="card">
+              <div class="card-head">
+                <h2>DNS-серверы (upstream)</h2>
+                <button
+                  class="btn sm ghost hidden"
+                  id="up-reset"
+                  type="button"
+                >
+                  Сбросить к конфигу
+                </button>
+              </div>
+              <div class="card-body up">
+                <p class="muted" id="up-status"></p>
+                <p class="up-warn hidden" id="up-invalid"></p>
+                <div class="up-group">
+                  <div class="up-title">
+                    Основные
+                    <span class="muted"
+                      >— опрашиваются наперегонки, берётся первый пригодный
+                      ответ</span
+                    >
+                  </div>
+                  <div class="up-list" id="up-primary"></div>
+                  <button
+                    class="btn sm ghost"
+                    id="up-add-primary"
+                    type="button"
+                  >
+                    + Добавить сервер
+                  </button>
+                </div>
+                <div class="up-group">
+                  <div class="up-title">
+                    Резервные
+                    <span class="muted">— только если основные не ответили</span>
+                  </div>
+                  <div class="up-list" id="up-fallback"></div>
+                  <button
+                    class="btn sm ghost"
+                    id="up-add-fallback"
+                    type="button"
+                  >
+                    + Добавить сервер
+                  </button>
+                </div>
+                <p class="muted up-hint">
+                  Форматы: <code>8.8.8.8</code>, <code>udp://…</code>,
+                  <code>tcp://…</code>, <code>2001:4860:4860::8888</code>,
+                  <code>dns.google</code>, DoT <code>tls://dns.google</code> или
+                  <code>tls://1.1.1.1#cloudflare-dns.com</code>, DoH
+                  <code>https://dns.google/dns-query</code>. Таймаут и ECS
+                  задаются в <code>config.yaml</code> (<span id="up-timeout"
+                    ></span
+                  >). Уже закэшированные ответы доживут до конца TTL.
+                </p>
+                <p class="up-error hidden" id="up-error"></p>
+                <button class="btn" id="up-save" type="button" disabled>
+                  Сохранить
+                </button>
+              </div>
+            </div>
+            <div class="card">
               <div class="card-body">
                 <h3>Сервер</h3>
                 <dl class="kv" id="server-info"></dl>
