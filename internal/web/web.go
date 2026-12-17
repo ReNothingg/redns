@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"html/template"
@@ -32,23 +33,37 @@ type Info struct {
 	CacheSize  int `json:"cache_entries"`
 }
 
+type UpstreamView struct {
+	Servers         []string `json:"servers"`
+	Fallback        []string `json:"fallback"`
+	Source          string   `json:"source"`
+	ConfigServers   []string `json:"config_servers"`
+	ConfigFallback  []string `json:"config_fallback"`
+	TimeoutMs       int64    `json:"timeout_ms"`
+	OverrideInvalid string   `json:"override_invalid,omitempty"`
+}
+
 type Options struct {
-	Host         string
-	IPv4, IPv6   string
-	Access       *access.Access
-	DoH          http.Handler
-	Version      string
-	Info         func() Info
-	Proxy        ProxyView
-	Stats        *stats.Stats
-	Store        *state.Store
-	Apply        func(state.Data)
-	PasswordHash func() string
-	AdminPublic  func() bool
-	Audit        *audit.Log
-	SessionsPath string
-	KeyedDoT     func() bool
-	Probes       *dnsx.Probes
+	Host           string
+	IPv4, IPv6     string
+	Access         *access.Access
+	DoH            http.Handler
+	Version        string
+	Info           func() Info
+	Proxy          ProxyView
+	Stats          *stats.Stats
+	Store          *state.Store
+	Apply          func(state.Data)
+	Upstreams      func() UpstreamView
+	SetUpstreams   func(servers, fallback []string) error
+	ResetUpstreams func() error
+	ProbeUpstream  func(ctx context.Context, server string) (dnsx.ProbeResult, error)
+	PasswordHash   func() string
+	AdminPublic    func() bool
+	Audit          *audit.Log
+	SessionsPath   string
+	KeyedDoT       func() bool
+	Probes         *dnsx.Probes
 }
 
 type Web struct {
