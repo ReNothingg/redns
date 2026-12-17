@@ -24,11 +24,17 @@ type Ban struct {
 	Created time.Time `json:"created"`
 }
 
+type UpstreamOverride struct {
+	Servers  []string `json:"servers"`
+	Fallback []string `json:"fallback"`
+}
+
 type Data struct {
 	Tokens      []Token           `json:"tokens"`
 	Revoked     []string          `json:"revoked"`
 	Bans        []Ban             `json:"bans"`
 	StrictProxy *bool             `json:"strict_proxy,omitempty"`
+	Upstream    *UpstreamOverride `json:"upstream,omitempty"`
 	Locks       map[string]string `json:"locks,omitempty"`
 }
 
@@ -115,6 +121,12 @@ func clone(d Data) Data {
 	if d.StrictProxy != nil {
 		v := *d.StrictProxy
 		out.StrictProxy = &v
+	}
+	if d.Upstream != nil {
+		out.Upstream = &UpstreamOverride{
+			Servers:  append([]string(nil), d.Upstream.Servers...),
+			Fallback: append([]string(nil), d.Upstream.Fallback...),
+		}
 	}
 	if d.Locks != nil {
 		out.Locks = make(map[string]string, len(d.Locks))

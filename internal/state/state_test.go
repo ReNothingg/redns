@@ -1,0 +1,63 @@
+package state
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestUpstreamOverrideRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Update(func(d *Data) error {
+		d.Upstream = &UpstreamOverride{Servers: []string{"8.8.8.8", "1.1.1.1"}, Fallback: []string{"9.9.9.9"}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := s2.Get().Upstream
+	if u == nil || len(u.Servers) != 2 || u.Servers[0] != "8.8.8.8" || len(u.Fallback) != 1 || u.Fallback[0] != "9.9.9.9" {
+		t.Fatalf("upstream = %+v", u)
+	}
+}
+
+func TestLegacyStateWithoutUpstream(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, []byte(`{"tokens":[],"revoked":[],"bans":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Get().Upstream != nil {
+		t.Fatal("upstream should be nil")
+	}
+}
+
+func TestCloneCopiesUpstream(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Update(func(d *Data) error {
+		d.Upstream = &UpstreamOverride{Servers: []string{"8.8.8.8"}, Fallback: []string{}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := s.Get()
+	got.Upstream.Servers[0] = "changed"
+	if again := s.Get(); again.Upstream.Servers[0] != "8.8.8.8" {
+		t.Fatalf("store mutated through clone: %+v", again.Upstream)
+	}
+}
