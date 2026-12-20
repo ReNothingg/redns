@@ -126,6 +126,7 @@ type Entry struct {
 	Name     string    `json:"name"`
 	Type     string    `json:"type"`
 	Action   string    `json:"action"`
+	Source   string    `json:"source,omitempty"`
 	Rcode    string    `json:"rcode"`
 	Answer   string    `json:"answer,omitempty"`
 	Duration float64   `json:"ms"`
@@ -181,7 +182,7 @@ func (l *QueryLog) Recent(n int, filter string) []Entry {
 	for i := 0; i < size && len(out) < n; i++ {
 		idx := (l.next - 1 - i + len(l.buf)) % len(l.buf)
 		e := l.buf[idx]
-		if filter != "" && !strings.Contains(e.Name, filter) && !strings.Contains(e.Client, filter) && e.Action != filter {
+		if filter != "" && !strings.Contains(e.Name, filter) && !strings.Contains(e.Client, filter) && e.Action != filter && !strings.Contains(strings.ToLower(e.Source), filter) {
 			continue
 		}
 		out = append(out, e)

@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -24,13 +25,75 @@ type ListInfo struct {
 }
 
 type loaded struct {
+	kind  string
+	src   config.ListSource
 	rules []lists.Rule
 	info  ListInfo
 	err   error
 }
 
+type effectiveBlock struct {
+	enabled       bool
+	allow         []string
+	domains       []string
+	source        string
+	invalid       string
+	configEnabled bool
+	configAllow   []string
+}
+
+func inlineOnly(s config.ListSource) bool {
+	return s.URL == "" && s.File == ""
+}
+
+func inlineAllow(b config.Block) []string {
+	out := []string{}
+	for _, s := range b.Allow {
+		if inlineOnly(s) {
+			out = append(out, s.Domains...)
+		}
+	}
+	return out
+}
+
+func normalizeDomains(in []string) ([]string, error) {
+	out := make([]string, 0, len(in))
+	seen := map[string]bool{}
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		d, err := lists.ParseDomain(s)
+		if err != nil {
+			return nil, err
+		}
+		if seen[d] {
+			continue
+		}
+		seen[d] = true
+		out = append(out, d)
+		if len(out) > 1000 {
+			return nil, errors.New("слишком много доменов: максимум 1000")
+		}
+	}
+	return out, nil
+}
+
+func configEffectiveBlock(cfg *config.Config) effectiveBlock {
+	allow := inlineAllow(cfg.Block)
+	return effectiveBlock{
+		enabled:       cfg.Block.Enabled,
+		allow:         allow,
+		domains:       []string{},
+		source:        "config",
+		configEnabled: cfg.Block.Enabled,
+		configAllow:   allow,
+	}
+}
+
 func load(ctx context.Context, cfg *config.Config, f *lists.Fetcher, kind string, s config.ListSource) loaded {
-	l := loaded{info: ListInfo{Kind: kind, Source: s.String()}}
+	l := loaded{kind: kind, src: s, info: ListInfo{Kind: kind, Source: s.String()}}
 	var body []byte
 	switch {
 	case s.URL != "":
@@ -56,7 +119,7 @@ func load(ctx context.Context, cfg *config.Config, f *lists.Fetcher, kind string
 	return l
 }
 
-func BuildPolicy(ctx context.Context, cfg *config.Config, f *lists.Fetcher) (*dnsx.Policy, []ListInfo, error) {
+func loadBase(ctx context.Context, cfg *config.Config, f *lists.Fetcher) ([]loaded, error) {
 	type job struct {
 		kind string
 		src  config.ListSource
@@ -71,11 +134,11 @@ func BuildPolicy(ctx context.Context, cfg *config.Config, f *lists.Fetcher) (*dn
 	for _, s := range cfg.Proxy.Isolate {
 		jobs = append(jobs, job{"isolate", s})
 	}
-	if cfg.Block.Enabled {
-		for _, s := range cfg.Block.Lists {
-			jobs = append(jobs, job{"block", s})
-		}
-		for _, s := range cfg.Block.Allow {
+	for _, s := range cfg.Block.Lists {
+		jobs = append(jobs, job{"block", s})
+	}
+	for _, s := range cfg.Block.Allow {
+		if !inlineOnly(s) {
 			jobs = append(jobs, job{"allow", s})
 		}
 	}
@@ -89,7 +152,18 @@ func BuildPolicy(ctx context.Context, cfg *config.Config, f *lists.Fetcher) (*dn
 		}(i, j)
 	}
 	wg.Wait()
+	for _, res := range results {
+		if res.err != nil {
+			return nil, fmt.Errorf("%s list %s: %w", res.info.Kind, res.info.Source, res.err)
+		}
+		if res.info.Error != "" {
+			slog.Warn("list unavailable", "kind", res.info.Kind, "source", res.info.Source, "err", res.info.Error)
+		}
+	}
+	return results, nil
+}
 
+func assemblePolicy(cfg *config.Config, base []loaded, blk effectiveBlock) (*dnsx.Policy, []ListInfo) {
 	p := &dnsx.Policy{
 		Host:     cfg.Hostname,
 		Proxy:    lists.NewRules(),
@@ -100,21 +174,22 @@ func BuildPolicy(ctx context.Context, cfg *config.Config, f *lists.Fetcher) (*dn
 		AllowAll: cfg.Proxy.AllowAllDomains,
 		Canaries: true,
 	}
-	if cfg.Block.Enabled {
+	if blk.enabled {
 		p.Block = lists.NewRules()
 	}
 	var infos []ListInfo
-	for i, res := range results {
-		if res.err != nil {
-			return nil, nil, fmt.Errorf("%s list %s: %w", res.info.Kind, res.info.Source, res.err)
+	for _, res := range base {
+		switch res.kind {
+		case "proxy", "exclude", "isolate":
+			infos = append(infos, res.info)
+		case "block", "allow":
+			if blk.enabled {
+				infos = append(infos, res.info)
+			}
 		}
-		if res.info.Error != "" {
-			slog.Warn("list unavailable", "kind", res.info.Kind, "source", res.info.Source, "err", res.info.Error)
-		}
-		infos = append(infos, res.info)
-		via := jobs[i].src.Via
+		via := res.src.Via
 		for _, r := range res.rules {
-			switch res.info.Kind {
+			switch res.kind {
 			case "proxy":
 				if !r.Exception {
 					p.Proxy.Add(r, via)
@@ -124,14 +199,43 @@ func BuildPolicy(ctx context.Context, cfg *config.Config, f *lists.Fetcher) (*dn
 			case "isolate":
 				p.Isolate.Add(r, "")
 			case "block":
-				if r.Exception {
-					p.Allow.Add(r, "")
-				} else {
-					p.Block.Add(r, "")
+				if blk.enabled {
+					if r.Exception {
+						p.Allow.Add(r, "")
+					} else {
+						p.Block.Add(r, "")
+					}
 				}
 			case "allow":
-				p.Allow.Add(r, "")
+				if blk.enabled {
+					p.Allow.Add(r, "")
+				}
 			}
+		}
+	}
+	if blk.enabled {
+		var domRules, allowRules int
+		for _, d := range blk.domains {
+			for _, r := range lists.ParseLine(d) {
+				if !r.Exception {
+					p.Block.Add(r, "")
+					domRules++
+				}
+			}
+		}
+		for _, d := range blk.allow {
+			for _, r := range lists.ParseLine(d) {
+				if !r.Exception {
+					p.Allow.Add(r, "")
+					allowRules++
+				}
+			}
+		}
+		if len(blk.domains) > 0 {
+			infos = append(infos, ListInfo{Kind: "block", Source: fmt.Sprintf("admin(%d)", len(blk.domains)), Rules: domRules})
+		}
+		if len(blk.allow) > 0 {
+			infos = append(infos, ListInfo{Kind: "allow", Source: fmt.Sprintf("inline(%d)", len(blk.allow)), Rules: allowRules})
 		}
 	}
 	for _, h := range cfg.Hosts {
@@ -142,5 +246,14 @@ func BuildPolicy(ctx context.Context, cfg *config.Config, f *lists.Fetcher) (*dn
 			}
 		}
 	}
-	return p, infos, nil
+	return p, infos
+}
+
+func BuildPolicy(ctx context.Context, cfg *config.Config, f *lists.Fetcher) (*dnsx.Policy, []ListInfo, error) {
+	base, err := loadBase(ctx, cfg, f)
+	if err != nil {
+		return nil, nil, err
+	}
+	pol, infos := assemblePolicy(cfg, base, configEffectiveBlock(cfg))
+	return pol, infos, nil
 }

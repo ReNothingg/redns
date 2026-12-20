@@ -9,6 +9,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -167,33 +169,58 @@ func (d *dohUpstream) Exchange(ctx context.Context, m *dns.Msg) (*dns.Msg, error
 }
 
 type result struct {
-	msg *dns.Msg
-	err error
+	msg    *dns.Msg
+	source string
+	err    error
 }
 
 func usable(m *dns.Msg) bool {
 	return m != nil && (m.Rcode == dns.RcodeSuccess || m.Rcode == dns.RcodeNameError)
 }
 
-func (u *Upstream) Exchange(ctx context.Context, m *dns.Msg) (*dns.Msg, error) {
-	r, err := u.race(ctx, u.primary, m)
-	if usable(r) || len(u.fallback) == 0 || ctx.Err() != nil {
-		return r, err
+func sourceName(e exchanger) string {
+	switch v := e.(type) {
+	case *plainUpstream:
+		if h, p, err := net.SplitHostPort(v.addr); err == nil && p == "53" {
+			return h
+		}
+		return v.addr
+	case *tlsUpstream:
+		if h, p, err := net.SplitHostPort(v.addr); err == nil && p == "853" {
+			return "tls://" + h
+		}
+	case *dohUpstream:
+		u, err := url.Parse(v.url)
+		if err != nil {
+			return v.url
+		}
+		u.User = nil
+		u.RawQuery = ""
+		u.Fragment = ""
+		return u.String()
 	}
-	r2, err2 := u.race(ctx, u.fallback, m)
-	if usable(r2) {
-		return r2, nil
-	}
-	if r != nil {
-		return r, nil
-	}
-	if r2 != nil {
-		return r2, nil
-	}
-	return nil, errors.Join(err, err2)
+	return e.String()
 }
 
-func (u *Upstream) race(ctx context.Context, group []exchanger, m *dns.Msg) (*dns.Msg, error) {
+func (u *Upstream) Exchange(ctx context.Context, m *dns.Msg) (*dns.Msg, string, error) {
+	r, src, err := u.race(ctx, u.primary, m)
+	if usable(r) || len(u.fallback) == 0 || ctx.Err() != nil {
+		return r, src, err
+	}
+	r2, src2, err2 := u.race(ctx, u.fallback, m)
+	if usable(r2) {
+		return r2, src2, nil
+	}
+	if r != nil {
+		return r, src, nil
+	}
+	if r2 != nil {
+		return r2, src2, nil
+	}
+	return nil, "", errors.Join(err, err2)
+}
+
+func (u *Upstream) race(ctx context.Context, group []exchanger, m *dns.Msg) (*dns.Msg, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, u.timeout)
 	defer cancel()
 	ch := make(chan result, len(group))
@@ -207,27 +234,28 @@ func (u *Upstream) race(ctx context.Context, group []exchanger, m *dns.Msg) (*dn
 			} else if r.Id != q.Id || !sameQuestion(q, r) {
 				r, err = nil, fmt.Errorf("%s: response does not match the query", e)
 			}
-			ch <- result{r, err}
+			ch <- result{msg: r, source: sourceName(e), err: err}
 		}(e, q)
 	}
 	var last *dns.Msg
+	var lastSource string
 	var errs []error
 	for range group {
 		res := <-ch
 		if usable(res.msg) {
-			return res.msg, nil
+			return res.msg, res.source, nil
 		}
 		if res.msg != nil {
-			last = res.msg
+			last, lastSource = res.msg, res.source
 		}
 		if res.err != nil {
 			errs = append(errs, res.err)
 		}
 	}
 	if last != nil {
-		return last, nil
+		return last, lastSource, nil
 	}
-	return nil, errors.Join(errs...)
+	return nil, "", errors.Join(errs...)
 }
 
 func sameQuestion(q, r *dns.Msg) bool {
@@ -236,4 +264,200 @@ func sameQuestion(q, r *dns.Msg) bool {
 	}
 	a, b := q.Question[0], r.Question[0]
 	return a.Qtype == b.Qtype && a.Qclass == b.Qclass && strings.EqualFold(a.Name, b.Name)
+}
+
+func ValidateUpstream(server string) error {
+	if err := validateUpstreamRaw(server); err != nil {
+		return fmt.Errorf("сервер %q: %w", server, err)
+	}
+	return nil
+}
+
+func validateUpstreamRaw(server string) error {
+	if server == "" || strings.TrimSpace(server) != server {
+		return errors.New("пустой адрес или пробелы")
+	}
+	scheme, rest := "udp", server
+	if strings.Contains(server, "://") {
+		scheme, rest, _ = strings.Cut(server, "://")
+	}
+	switch scheme {
+	case "udp", "tcp":
+		return validateHostPort(rest)
+	case "tls":
+		host, sni, hasSni := strings.Cut(rest, "#")
+		if err := validateHostPort(host); err != nil {
+			return err
+		}
+		if hasSni {
+			if sni == "" {
+				return errors.New("пустой SNI после #")
+			}
+			if err := validateHostname(sni); err != nil {
+				return fmt.Errorf("некорректный SNI %q", sni)
+			}
+		} else if hostIsIP(host) {
+			return errors.New("для IP-хоста нужен SNI после #")
+		}
+		return nil
+	case "https":
+		u, err := url.Parse(server)
+		if err != nil || u.Scheme != "https" || u.Host == "" {
+			return errors.New("некорректный URL")
+		}
+		if u.User != nil {
+			return errors.New("учётные данные в URL не допускаются")
+		}
+		if err := validateHost(u.Hostname()); err != nil {
+			return err
+		}
+		if p := u.Port(); p != "" {
+			return validatePort(p)
+		}
+		return nil
+	default:
+		return fmt.Errorf("неподдерживаемая схема %q", scheme)
+	}
+}
+
+func hostIsIP(s string) bool {
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		return net.ParseIP(s[1:len(s)-1]) != nil
+	}
+	if net.ParseIP(s) != nil {
+		return true
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		return net.ParseIP(h) != nil
+	}
+	return false
+}
+
+func validateHostPort(s string) error {
+	if s == "" {
+		return errors.New("не указан хост")
+	}
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		ip := net.ParseIP(s[1 : len(s)-1])
+		if ip == nil || ip.To4() != nil {
+			return fmt.Errorf("некорректный адрес %q", s)
+		}
+		return nil
+	}
+	if net.ParseIP(s) != nil {
+		return nil
+	}
+	if host, port, err := net.SplitHostPort(s); err == nil {
+		if err := validateHost(host); err != nil {
+			return err
+		}
+		return validatePort(port)
+	}
+	if strings.Contains(s, ":") {
+		return fmt.Errorf("некорректный адрес %q", s)
+	}
+	return validateHost(s)
+}
+
+func validateHost(h string) error {
+	if h == "" {
+		return errors.New("не указан хост")
+	}
+	if net.ParseIP(h) != nil {
+		return nil
+	}
+	digits := true
+	for i := 0; i < len(h); i++ {
+		if (h[i] < '0' || h[i] > '9') && h[i] != '.' {
+			digits = false
+			break
+		}
+	}
+	if digits {
+		return fmt.Errorf("некорректный IP %q", h)
+	}
+	return validateHostname(h)
+}
+
+func validateHostname(h string) error {
+	name := strings.TrimSuffix(h, ".")
+	if name == "" || len(name) > 253 {
+		return fmt.Errorf("некорректное имя хоста %q", h)
+	}
+	for _, label := range strings.Split(name, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return fmt.Errorf("некорректное имя хоста %q", h)
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return fmt.Errorf("некорректное имя хоста %q", h)
+			}
+		}
+	}
+	return nil
+}
+
+func validatePort(p string) error {
+	if p == "" {
+		return errors.New("некорректный порт")
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < '0' || p[i] > '9' {
+			return fmt.Errorf("некорректный порт %q", p)
+		}
+	}
+	n, err := strconv.Atoi(p)
+	if err != nil || n < 1 || n > 65535 {
+		return fmt.Errorf("некорректный порт %q", p)
+	}
+	return nil
+}
+
+func ValidateUpstreams(primary, fallback []string) error {
+	if len(primary) == 0 {
+		return errors.New("нужен хотя бы один основной сервер")
+	}
+	for _, s := range primary {
+		if err := ValidateUpstream(s); err != nil {
+			return err
+		}
+	}
+	for _, s := range fallback {
+		if err := ValidateUpstream(s); err != nil {
+			return err
+		}
+	}
+	_, err := NewUpstream(primary, fallback, time.Second)
+	return err
+}
+
+type ProbeResult struct {
+	Source string `json:"source"`
+	Rcode  string `json:"rcode"`
+	MS     int64  `json:"ms"`
+}
+
+func ProbeUpstream(ctx context.Context, server string, timeout time.Duration) (ProbeResult, error) {
+	if err := ValidateUpstream(server); err != nil {
+		return ProbeResult{}, err
+	}
+	if timeout <= 0 {
+		timeout = 2500 * time.Millisecond
+	}
+	e, err := parseUpstream(server, timeout)
+	if err != nil {
+		return ProbeResult{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	q := new(dns.Msg)
+	q.SetQuestion("example.com.", dns.TypeA)
+	q.RecursionDesired = true
+	start := time.Now()
+	m, err := e.Exchange(ctx, q)
+	if err != nil {
+		return ProbeResult{Source: sourceName(e)}, err
+	}
+	return ProbeResult{Source: sourceName(e), Rcode: dns.RcodeToString[m.Rcode], MS: time.Since(start).Milliseconds()}, nil
 }
