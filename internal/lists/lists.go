@@ -71,15 +71,38 @@ func (r *Rules) Len() int {
 }
 
 func (r *Rules) Match(name string) (string, bool) {
+	tag, _, ok := r.match(name)
+	return tag, ok
+}
+
+// MatchedRule formats the winning rule only for diagnostics, outside the DNS hot path.
+func (r *Rules) MatchedRule(name string) string {
+	_, rule, ok := r.match(name)
+	if !ok {
+		return ""
+	}
+	switch rule.Kind {
+	case Exact:
+		return "full:" + rule.Value
+	case Keyword:
+		return "keyword:" + rule.Value
+	case Regexp:
+		return "regexp:" + rule.Value
+	default:
+		return rule.Value
+	}
+}
+
+func (r *Rules) match(name string) (string, Rule, bool) {
 	if r == nil || name == "" {
-		return "", false
+		return "", Rule{}, false
 	}
 	if tag, ok := r.exact[name]; ok {
-		return tag, true
+		return tag, Rule{Kind: Exact, Value: name}, true
 	}
 	for s := name; ; {
 		if tag, ok := r.suffix[s]; ok {
-			return tag, true
+			return tag, Rule{Kind: Suffix, Value: s}, true
 		}
 		i := strings.IndexByte(s, '.')
 		if i < 0 {
@@ -89,15 +112,15 @@ func (r *Rules) Match(name string) (string, bool) {
 	}
 	for _, k := range r.keywords {
 		if strings.Contains(name, k.s) {
-			return k.tag, true
+			return k.tag, Rule{Kind: Keyword, Value: k.s}, true
 		}
 	}
 	for _, x := range r.regexps {
 		if x.re.MatchString(name) {
-			return x.tag, true
+			return x.tag, Rule{Kind: Regexp, Value: x.re.String()}, true
 		}
 	}
-	return "", false
+	return "", Rule{}, false
 }
 
 func Normalize(name string) string {

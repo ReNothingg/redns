@@ -49,7 +49,7 @@ ChatGPT, Claude, Gemini и ещё сотни сервисов сами не пу
 
 | | |
 | --- | --- |
-| **Нейросети** | ChatGPT и Codex, Claude и Claude Code, Gemini и AI Studio, Grok, Copilot, Perplexity, Midjourney, Suno |
+| **Нейросети** | ChatGPT, Codex и Sound, Claude и Claude Code, Gemini и AI Studio, Grok, Copilot, Perplexity, Midjourney, Suno |
 | **Редакторы и агенты** | Cursor, Windsurf, Zed, Warp, JetBrains AI, Replit, Lovable, v0, OpenRouter |
 | **Игры** | Brawl Stars, Clash Royale, Clash of Clans, Squad Busters, Hay Day, mo.co, Marvel Snap, Xbox, GeForce NOW |
 | **Музыка и видео** | Spotify, Twitch, Tidal, Deezer, SoundCloud |
@@ -214,6 +214,28 @@ proxy:
 
 `warp.txt` должен стоять в списке первым. Без WARP эти сайты идут через обычный прокси.
 
+Для частых подключений Codex можно добавить в существующий раздел `proxy` строку
+`preconnect: [chatgpt.com, ws.chatgpt.com, codex-cloud-backend.chatgpt.com]`
+и выполнить `sudo systemctl restart redns`. По умолчанию список пуст. Поддерживаются
+до 16 точных имён на Linux и macOS. После двух прямых TLS-подключений за четыре
+секунды ReDNS заранее открывает один TCP-сокет к тому же адресу. Он ждёт до четырёх
+секунд и используется один раз после проверки доступа, маршрута и IP в DNS.
+Каждый клиент сам устанавливает TLS. Через SOCKS и другие выходы подготовка отключена.
+Счётчики `proxy_preconnect_ready` и `proxy_preconnect_hits` в `redns stats` показывают,
+сколько соединений сервер подготовил и сколько из них пригодилось.
+
+Файлы Sound (AudioGen) загружаются с разных региональных серверов. Все они
+попадают под правило `oaiusercontent.com` в `lists/ai.txt`. Проверить маршрут
+можно по именам хостов без приватных ссылок на файлы.
+
+```bash
+redns why -rule sdmntpritalynorth.oaiusercontent.com sdmntpreastus2.oaiusercontent.com sdmntprdenmarkeast.oaiusercontent.com
+```
+
+Для каждого имени ожидается `proxy [oaiusercontent.com]`. На клиенте с активным
+ReDNS адрес хоста должен совпадать с адресом прокси. Добавлять каждый регион
+в `preconnect` для маршрутизации не требуется.
+
 Бывает, что поддомен живёт у другого хостера, чем основной сайт, а сертификат основного сайта подходит и ему. Все сайты идут через один IP сервера, поэтому Chrome шлёт запросы к поддомену по уже открытому соединению с основным сайтом, и тот отвечает чужой ошибкой. Пример: `developers.openai.com` при открытом `platform.openai.com` показывает Cloudflare Error 1016, а на платформе не грузятся картинки. Такие имена собраны в `isolate.txt`. Когда устройство спрашивает адрес имени из этого списка, сервер закрывает его соединения с сайтами, чей сертификат подходит и этому имени, и браузер открывает новое соединение куда надо. В конфиге:
 
 ```yaml
@@ -233,6 +255,7 @@ sudo systemctl reload redns
 | Команда | Что делает |
 | --- | --- |
 | `redns why chatgpt.com` | через что идёт домен: proxy, block или forward |
+| `redns why -rule имя1 имя2` | маршрут каждого имени и сработавшее правило прокси или блокировки |
 | `redns log -f` | DNS-запросы в реальном времени |
 | `redns stats` | счётчики и топ доменов через прокси |
 | `redns clients` | клиенты и их ключи |

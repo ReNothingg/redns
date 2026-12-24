@@ -23,18 +23,19 @@ import (
 	"github.com/renothingg/redns/internal/stats"
 )
 
-type LookupFunc func(ctx context.Context, host string, want6 bool) ([]netip.Addr, error)
+type LookupFunc func(ctx context.Context, host string, ipv6 bool) ([]netip.Addr, error)
 
 type Options struct {
-	Access     *access.Access
-	Policy     func() *dnsx.Policy
-	Lookup     LookupFunc
-	Stats      *stats.Stats
-	Hints      *Hints
-	Exits      map[string]string
-	Forwards   []config.Forward
-	SelfIPs    []netip.Addr
-	IPv6Egress bool
+	Access       *access.Access
+	Policy       func() *dnsx.Policy
+	LookupFamily LookupFunc
+	Preconnect   []string
+	Stats        *stats.Stats
+	Hints        *Hints
+	Exits        map[string]string
+	Forwards     []config.Forward
+	SelfIPs      []netip.Addr
+	IPv6Egress   bool
 
 	AllowPrivate      bool
 	DialTimeout       time.Duration
@@ -59,9 +60,16 @@ type Proxy struct {
 	mu      sync.Mutex
 	clients map[netip.Prefix]*clientStat
 	certs   certCache
+	warm    map[string]*warmSlot
 	self    map[netip.Addr]bool
 	lns     []net.Listener
 	closed  atomic.Bool
+}
+
+// Keep quiet streams alive across NAT and release abandoned connections
+// when a client switches networks. No application-level idle deadline.
+var keepAlive = net.KeepAliveConfig{
+	Enable: true, Idle: 15 * time.Second, Interval: 10 * time.Second, Count: 6,
 }
 
 func New(o Options) *Proxy {
@@ -80,9 +88,13 @@ func New(o Options) *Proxy {
 	p := &Proxy{
 		o:       o,
 		limiter: dnsx.NewLimiter(o.ConnRate),
-		dialer:  net.Dialer{KeepAlive: 30 * time.Second},
+		dialer:  net.Dialer{KeepAliveConfig: keepAlive},
 		clients: map[netip.Prefix]*clientStat{},
 		self:    map[netip.Addr]bool{},
+	}
+	p.warm = make(map[string]*warmSlot, len(o.Preconnect))
+	for _, host := range o.Preconnect {
+		p.warm[host] = &warmSlot{}
 	}
 	for _, a := range o.SelfIPs {
 		p.self[a.Unmap()] = true
@@ -91,7 +103,7 @@ func New(o Options) *Proxy {
 }
 
 func listenTCP(addr string) (net.Listener, error) {
-	lc := net.ListenConfig{KeepAlive: 30 * time.Second}
+	lc := net.ListenConfig{KeepAliveConfig: keepAlive}
 	return lc.Listen(context.Background(), "tcp", addr)
 }
 
@@ -135,6 +147,9 @@ func (p *Proxy) track(ln net.Listener) {
 
 func (p *Proxy) Close() error {
 	p.closed.Store(true)
+	for _, slot := range p.warm {
+		slot.close()
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, ln := range p.lns {
@@ -307,6 +322,11 @@ func (p *Proxy) relay(c net.Conn, ip netip.Addr, host string, port int, exit str
 			return
 		}
 		_ = up.SetWriteDeadline(time.Time{})
+		if slot := p.warm[host]; slot != nil && port == p.o.TLSPort && exit == "" {
+			if remote, ok := up.RemoteAddr().(*net.TCPAddr); ok {
+				slot.prepare(p, remote.AddrPort())
+			}
+		}
 	}
 	upN, downN = splice(c, up)
 	upN += int64(len(prefix))
@@ -451,102 +471,7 @@ func (p *Proxy) dial(ctx context.Context, host string, port int, exit string) (n
 		}
 		return p.dialAddr(ctx, config.HostPort(addr, def))
 	}
-	addrs, err := p.o.Lookup(ctx, host, p.o.IPv6Egress)
-	if err != nil {
-		return nil, err
-	}
-	var v4, v6 []netip.Addr
-	for _, a := range addrs {
-		if p.forbidden(a) {
-			continue
-		}
-		if a.Is4() {
-			v4 = append(v4, a)
-		} else {
-			v6 = append(v6, a)
-		}
-	}
-
-	var order []netip.Addr
-	for i := 0; i < max(len(v4), len(v6)); i++ {
-		if i < len(v4) {
-			order = append(order, v4[i])
-		}
-		if i < len(v6) {
-			order = append(order, v6[i])
-		}
-	}
-	if len(order) == 0 {
-		return nil, errors.New("no usable addresses for " + host)
-	}
-	if len(order) > 4 {
-		order = order[:4]
-	}
-	return p.happyEyeballs(ctx, order, port)
-}
-
-func (p *Proxy) happyEyeballs(ctx context.Context, addrs []netip.Addr, port int) (net.Conn, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	type res struct {
-		c   net.Conn
-		err error
-	}
-	ch := make(chan res, len(addrs))
-	next := 0
-	start := func() {
-		a := netip.AddrPortFrom(addrs[next], uint16(port)).String()
-		next++
-		go func() {
-			c, err := p.dialAddr(ctx, a)
-			ch <- res{c, err}
-		}()
-	}
-	start()
-	pending := 1
-	timer := time.NewTimer(250 * time.Millisecond)
-	defer timer.Stop()
-	var errs []error
-	for pending > 0 {
-		select {
-		case r := <-ch:
-			pending--
-			if r.err == nil {
-				cancel()
-
-				go func(n int) {
-					for i := 0; i < n; i++ {
-						if x := <-ch; x.c != nil {
-							x.c.Close()
-						}
-					}
-				}(pending)
-				return r.c, nil
-			}
-			errs = append(errs, r.err)
-			if next < len(addrs) {
-				start()
-				pending++
-				timer.Reset(250 * time.Millisecond)
-			}
-		case <-timer.C:
-			if next < len(addrs) {
-				start()
-				pending++
-				timer.Reset(250 * time.Millisecond)
-			}
-		case <-ctx.Done():
-			go func(n int) {
-				for i := 0; i < n; i++ {
-					if x := <-ch; x.c != nil {
-						x.c.Close()
-					}
-				}
-			}(pending)
-			return nil, ctx.Err()
-		}
-	}
-	return nil, errors.Join(errs...)
+	return p.dialDirect(ctx, host, port)
 }
 
 type prefixConn struct {

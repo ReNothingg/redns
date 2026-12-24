@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -162,7 +163,8 @@ func New(ctx context.Context, cfg *config.Config, version string) (*App, error) 
 	a.proxy = proxy.New(proxy.Options{
 		Access:            a.access,
 		Policy:            a.res.Policy,
-		Lookup:            a.res.LookupNetIP,
+		LookupFamily:      a.res.LookupIPFamily,
+		Preconnect:        cfg.Proxy.Preconnect,
 		Stats:             a.stats,
 		Hints:             a.hints,
 		Exits:             cfg.Proxy.Exits,
@@ -342,6 +344,9 @@ func (a *App) Reload(ctx context.Context) error {
 		return err
 	}
 
+	if !slices.Equal(cfg.Proxy.Preconnect, a.cfg.Proxy.Preconnect) {
+		return errors.New("proxy.preconnect применяется только перезапуском: sudo systemctl restart redns")
+	}
 	if !reflect.DeepEqual(cfg.Proxy.Exits, a.cfg.Proxy.Exits) || !reflect.DeepEqual(cfg.Proxy.Forwards, a.cfg.Proxy.Forwards) {
 		return errors.New("proxy.exits и proxy.forwards применяются только перезапуском: sudo systemctl restart redns")
 	}
@@ -422,8 +427,16 @@ func (a *App) adminHandler() http.Handler {
 	})
 	mux.HandleFunc("/check", func(w http.ResponseWriter, r *http.Request) {
 		name := lists.Normalize(r.URL.Query().Get("name"))
-		act, exit := a.res.Policy().Decide(name)
-		writeJSON(w, map[string]string{"name": name, "action": act.String(), "exit": exit})
+		p := a.res.Policy()
+		act, exit := p.Decide(name)
+		result := map[string]string{"name": name, "action": act.String(), "exit": exit}
+		switch act {
+		case dnsx.ActProxy:
+			result["rule"] = p.Proxy.MatchedRule(name)
+		case dnsx.ActBlock:
+			result["rule"] = p.Block.MatchedRule(name)
+		}
+		writeJSON(w, result)
 	})
 	mux.HandleFunc("/reload", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

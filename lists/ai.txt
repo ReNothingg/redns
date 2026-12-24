@@ -10,6 +10,8 @@ chat.com
 ai.com
 sora.com
 oaistatic.com
+# Sound (AudioGen) выдаёт файлы с региональных sdmnt*.oaiusercontent.com.
+# Оставляем правило на весь домен, чтобы новые регионы тоже шли через прокси.
 oaiusercontent.com
 chatgpt.livekit.cloud
 openaiapi-site.azureedge.net

@@ -109,7 +109,8 @@ type Proxy struct {
 	DialTimeout              time.Duration `yaml:"dial_timeout"`
 	HandshakeTimeout         time.Duration `yaml:"handshake_timeout"`
 
-	IPv6Egress string `yaml:"ipv6_egress"`
+	Preconnect []string `yaml:"preconnect"`
+	IPv6Egress string   `yaml:"ipv6_egress"`
 }
 
 type Forward struct {
@@ -378,6 +379,16 @@ func (c *Config) Validate() error {
 				errs = append(errs, fmt.Errorf("proxy.lists %s: via %q is not defined in proxy.exits", s, s.Via))
 			}
 		}
+	}
+	if len(c.Proxy.Preconnect) > 16 {
+		errs = append(errs, errors.New("proxy.preconnect: at most 16 exact hostnames"))
+	}
+	for i, host := range c.Proxy.Preconnect {
+		host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+		if _, err := netip.ParseAddr(host); !ValidHostname(host) || err == nil {
+			errs = append(errs, fmt.Errorf("proxy.preconnect[%d]: expected an exact hostname", i))
+		}
+		c.Proxy.Preconnect[i] = host
 	}
 	switch c.Proxy.IPv6Egress {
 	case "", "auto", "on", "off":

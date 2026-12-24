@@ -260,3 +260,28 @@ func TestPublicDNSWithStrictProxy(t *testing.T) {
 		t.Fatalf("authorized DNS client: answer %s, proxy allowed %t", ip, r.access.ProxyAllowed(client.IP))
 	}
 }
+
+func TestProxyLookupPrefetch(t *testing.T) {
+	f := &fakeUpstream{}
+	f.ip.Store("1.1.1.1")
+	r, c, _ := testResolver(f, time.Hour)
+	r.opt.Prefetch = true
+	k := cacheKey{name: "example.com", qtype: dns.TypeA}
+	m := query("example.com.")
+	m.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: net.ParseIP("8.8.8.8")}}
+	c.Set(k, m)
+	e, _ := c.Get(k)
+	e.stored = time.Now().Add(-56 * time.Second)
+	e.hits.Store(3)
+	ips, err := r.LookupIPFamily(context.Background(), "Example.com.", false)
+	if err != nil || len(ips) != 1 || ips[0].String() != "8.8.8.8" {
+		t.Fatalf("cached IP %v, err %v", ips, err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for e.fetching.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if next, fresh := c.Get(k); !fresh || next == e || f.calls.Load() != 1 {
+		t.Fatal("expected a single background refresh")
+	}
+}

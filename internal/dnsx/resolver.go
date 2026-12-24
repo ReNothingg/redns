@@ -291,53 +291,33 @@ func (r *Resolver) refresh(k cacheKey, e *cacheEntry) {
 	}()
 }
 
-func (r *Resolver) LookupNetIP(ctx context.Context, host string, want6 bool) ([]netip.Addr, error) {
-	host = lists.Normalize(host)
-	types := []uint16{dns.TypeA}
-	if want6 {
-		types = append(types, dns.TypeAAAA)
+// LookupIPFamily resolves just one address family. The proxy can start dialing
+// as soon as one family is ready, even if the other resolver times out.
+func (r *Resolver) LookupIPFamily(ctx context.Context, host string, ipv6 bool) ([]netip.Addr, error) {
+	k := cacheKey{name: lists.Normalize(host), qtype: dns.TypeA}
+	if ipv6 {
+		k.qtype = dns.TypeAAAA
 	}
-	type res struct {
-		addrs []netip.Addr
-		err   error
-	}
-	ch := make(chan res, len(types))
-	for _, t := range types {
-		go func(t uint16) {
-			k := cacheKey{name: host, qtype: t}
-			e, fresh := r.cache.Get(k)
-			var m *dns.Msg
-			var err error
-			switch {
-			case fresh:
-				m = e.msg
-			case e != nil && r.opt.Optimistic > 0 && r.cache.expiredFor(e) < min(r.opt.Optimistic, lookupStaleMax):
-				m = e.msg
-				r.refresh(k, e)
-			default:
-				if m, err = r.fetch(ctx, k); err != nil && e != nil {
-					m, err = e.msg, nil
-				}
-			}
-			ch <- res{addrsFrom(m), err}
-		}(t)
-	}
-	var out []netip.Addr
-	var errs []error
-	for range types {
-		x := <-ch
-		out = append(out, x.addrs...)
-		if x.err != nil {
-			errs = append(errs, x.err)
+	e, fresh := r.cache.Get(k)
+	switch {
+	case fresh:
+		if r.opt.Prefetch {
+			r.maybePrefetch(k, e)
 		}
-	}
-	if len(out) == 0 {
-		if err := errors.Join(errs...); err != nil {
+		return addrsFrom(e.msg), nil
+	case e != nil && r.opt.Optimistic > 0 && r.cache.expiredFor(e) < min(r.opt.Optimistic, lookupStaleMax):
+		r.refresh(k, e)
+		return addrsFrom(e.msg), nil
+	default:
+		m, err := r.fetch(ctx, k)
+		if err != nil {
+			if e != nil && r.opt.ServeStale {
+				return addrsFrom(e.msg), nil
+			}
 			return nil, err
 		}
-		return nil, errors.New("no addresses for " + host)
+		return addrsFrom(m), nil
 	}
-	return out, nil
 }
 
 func addrsFrom(m *dns.Msg) []netip.Addr {

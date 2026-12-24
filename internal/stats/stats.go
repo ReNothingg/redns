@@ -22,12 +22,14 @@ type Stats struct {
 	Refused      atomic.Uint64
 	RateLimited  atomic.Uint64
 
-	ConnsTotal  atomic.Uint64
-	ConnsActive atomic.Int64
-	ConnsDenied atomic.Uint64
-	DialErrors  atomic.Uint64
-	BytesUp     atomic.Uint64
-	BytesDown   atomic.Uint64
+	ConnsTotal      atomic.Uint64
+	ConnsActive     atomic.Int64
+	ConnsDenied     atomic.Uint64
+	DialErrors      atomic.Uint64
+	PreconnectReady atomic.Uint64
+	PreconnectHits  atomic.Uint64
+	BytesUp         atomic.Uint64
+	BytesDown       atomic.Uint64
 
 	topMu sync.Mutex
 	top   map[string]uint64
@@ -63,45 +65,49 @@ type Count struct {
 }
 
 type Snapshot struct {
-	Uptime       string            `json:"uptime"`
-	Queries      uint64            `json:"queries"`
-	ByProto      map[string]uint64 `json:"by_proto"`
-	Proxied      uint64            `json:"proxied_answers"`
-	Blocked      uint64            `json:"blocked"`
-	Forwarded    uint64            `json:"forwarded"`
-	CacheHits    uint64            `json:"cache_hits"`
-	StaleServed  uint64            `json:"stale_served"`
-	UpstreamErrs uint64            `json:"upstream_errors"`
-	Refused      uint64            `json:"refused"`
-	RateLimited  uint64            `json:"rate_limited"`
-	ConnsTotal   uint64            `json:"proxy_conns_total"`
-	ConnsActive  int64             `json:"proxy_conns_active"`
-	ConnsDenied  uint64            `json:"proxy_conns_denied"`
-	DialErrors   uint64            `json:"proxy_dial_errors"`
-	BytesUp      uint64            `json:"proxy_bytes_up"`
-	BytesDown    uint64            `json:"proxy_bytes_down"`
-	TopProxied   []Count           `json:"top_proxied"`
+	Uptime          string            `json:"uptime"`
+	Queries         uint64            `json:"queries"`
+	ByProto         map[string]uint64 `json:"by_proto"`
+	Proxied         uint64            `json:"proxied_answers"`
+	Blocked         uint64            `json:"blocked"`
+	Forwarded       uint64            `json:"forwarded"`
+	CacheHits       uint64            `json:"cache_hits"`
+	StaleServed     uint64            `json:"stale_served"`
+	UpstreamErrs    uint64            `json:"upstream_errors"`
+	Refused         uint64            `json:"refused"`
+	RateLimited     uint64            `json:"rate_limited"`
+	ConnsTotal      uint64            `json:"proxy_conns_total"`
+	ConnsActive     int64             `json:"proxy_conns_active"`
+	ConnsDenied     uint64            `json:"proxy_conns_denied"`
+	DialErrors      uint64            `json:"proxy_dial_errors"`
+	PreconnectReady uint64            `json:"proxy_preconnect_ready"`
+	PreconnectHits  uint64            `json:"proxy_preconnect_hits"`
+	BytesUp         uint64            `json:"proxy_bytes_up"`
+	BytesDown       uint64            `json:"proxy_bytes_down"`
+	TopProxied      []Count           `json:"top_proxied"`
 }
 
 func (s *Stats) Snapshot() Snapshot {
 	snap := Snapshot{
-		Uptime:       time.Since(s.Started).Round(time.Second).String(),
-		Queries:      s.Queries.Load(),
-		ByProto:      map[string]uint64{},
-		Proxied:      s.Proxied.Load(),
-		Blocked:      s.Blocked.Load(),
-		Forwarded:    s.Forwarded.Load(),
-		CacheHits:    s.CacheHits.Load(),
-		StaleServed:  s.StaleServed.Load(),
-		UpstreamErrs: s.UpstreamErrs.Load(),
-		Refused:      s.Refused.Load(),
-		RateLimited:  s.RateLimited.Load(),
-		ConnsTotal:   s.ConnsTotal.Load(),
-		ConnsActive:  s.ConnsActive.Load(),
-		ConnsDenied:  s.ConnsDenied.Load(),
-		DialErrors:   s.DialErrors.Load(),
-		BytesUp:      s.BytesUp.Load(),
-		BytesDown:    s.BytesDown.Load(),
+		Uptime:          time.Since(s.Started).Round(time.Second).String(),
+		Queries:         s.Queries.Load(),
+		ByProto:         map[string]uint64{},
+		Proxied:         s.Proxied.Load(),
+		Blocked:         s.Blocked.Load(),
+		Forwarded:       s.Forwarded.Load(),
+		CacheHits:       s.CacheHits.Load(),
+		StaleServed:     s.StaleServed.Load(),
+		UpstreamErrs:    s.UpstreamErrs.Load(),
+		Refused:         s.Refused.Load(),
+		RateLimited:     s.RateLimited.Load(),
+		ConnsTotal:      s.ConnsTotal.Load(),
+		ConnsActive:     s.ConnsActive.Load(),
+		ConnsDenied:     s.ConnsDenied.Load(),
+		DialErrors:      s.DialErrors.Load(),
+		PreconnectReady: s.PreconnectReady.Load(),
+		PreconnectHits:  s.PreconnectHits.Load(),
+		BytesUp:         s.BytesUp.Load(),
+		BytesDown:       s.BytesDown.Load(),
 	}
 	s.ByProto.Range(func(k, v any) bool {
 		snap.ByProto[k.(string)] = v.(*atomic.Uint64).Load()
