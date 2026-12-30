@@ -45,3 +45,11 @@ func TestParseDomain(t *testing.T) {
 		}
 	}
 }
+
+func TestSingleDomain(t *testing.T) {
+	for _, s := range []string{"domain:first.example second.example", "full:first.example second.example", "0.0.0.0 first.example"} {
+		if d, err := ParseDomain(s); err == nil {
+			t.Errorf("%q silently reduced to %q", s, d)
+		}
+	}
+}

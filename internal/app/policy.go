@@ -80,6 +80,19 @@ func normalizeDomains(in []string) ([]string, error) {
 	return out, nil
 }
 
+// Inline Adblock exceptions from config.yaml may be saved unchanged in the UI.
+func normalizeAllow(in []string) ([]string, error) {
+	domains := make([]string, len(in))
+	for i, s := range in {
+		s = strings.TrimSpace(s)
+		if strings.HasPrefix(s, "@@||") {
+			s = s[2:]
+		}
+		domains[i] = s
+	}
+	return normalizeDomains(domains)
+}
+
 func configEffectiveBlock(cfg *config.Config) effectiveBlock {
 	allow := inlineAllow(cfg.Block)
 	return effectiveBlock{
@@ -153,7 +166,7 @@ func loadBase(ctx context.Context, cfg *config.Config, f *lists.Fetcher) ([]load
 	}
 	wg.Wait()
 	for _, res := range results {
-		if res.err != nil {
+		if res.err != nil && res.kind != "block" && res.kind != "allow" {
 			return nil, fmt.Errorf("%s list %s: %w", res.info.Kind, res.info.Source, res.err)
 		}
 		if res.info.Error != "" {
@@ -161,6 +174,19 @@ func loadBase(ctx context.Context, cfg *config.Config, f *lists.Fetcher) ([]load
 		}
 	}
 	return results, nil
+}
+
+// Preload disabled lists, but require local files only when the effective
+// policy uses them. A later enable must check this before persisting the flag.
+func checkBlockFiles(base []loaded, enabled bool) error {
+	if enabled {
+		for _, res := range base {
+			if res.err != nil {
+				return fmt.Errorf("не удалось загрузить список %s (%s): %w", res.kind, res.info.Source, res.err)
+			}
+		}
+	}
+	return nil
 }
 
 func assemblePolicy(cfg *config.Config, base []loaded, blk effectiveBlock) (*dnsx.Policy, []ListInfo) {
@@ -225,10 +251,8 @@ func assemblePolicy(cfg *config.Config, base []loaded, blk effectiveBlock) (*dns
 		}
 		for _, d := range blk.allow {
 			for _, r := range lists.ParseLine(d) {
-				if !r.Exception {
-					p.Allow.Add(r, "")
-					allowRules++
-				}
+				p.Allow.Add(r, "")
+				allowRules++
 			}
 		}
 		if len(blk.domains) > 0 {
@@ -252,6 +276,9 @@ func assemblePolicy(cfg *config.Config, base []loaded, blk effectiveBlock) (*dns
 func BuildPolicy(ctx context.Context, cfg *config.Config, f *lists.Fetcher) (*dnsx.Policy, []ListInfo, error) {
 	base, err := loadBase(ctx, cfg, f)
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkBlockFiles(base, cfg.Block.Enabled); err != nil {
 		return nil, nil, err
 	}
 	pol, infos := assemblePolicy(cfg, base, configEffectiveBlock(cfg))

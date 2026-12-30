@@ -34,7 +34,6 @@ func testBlockApp(t *testing.T, cfg *config.Config) *App {
 		t.Fatal(err)
 	}
 	a.polCfg = cfg
-	a.blockCfg = cfg.Block
 	a.res = dnsx.NewResolver(dnsx.Options{}, nil, nil, up, nil, stats.New(0), nil)
 	if err := a.applyBlockLocked(); err != nil {
 		t.Fatal(err)

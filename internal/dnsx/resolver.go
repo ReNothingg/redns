@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/netip"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -53,16 +54,26 @@ type Resolver struct {
 	opt     Options
 	policy  atomic.Pointer[Policy]
 	cache   *Cache
-	up      atomic.Pointer[Upstream]
+	upMu    sync.RWMutex
+	up      *resolverUpstream
 	access  *access.Access
 	stats   *stats.Stats
 	hinter  Hinter
 	probes  *Probes
 	isolate IsolateFunc
-	sf      singleflight.Group
 }
 
-func (r *Resolver) SetUpstream(u *Upstream) { r.up.Store(u) }
+// Each configuration coalesces only its own in-flight requests.
+type resolverUpstream struct {
+	*Upstream
+	sf singleflight.Group
+}
+
+func (r *Resolver) SetUpstream(u *Upstream) {
+	r.upMu.Lock()
+	r.up = &resolverUpstream{Upstream: u}
+	r.upMu.Unlock()
+}
 
 func (r *Resolver) SetProbes(p *Probes) { r.probes = p }
 
@@ -76,7 +87,7 @@ func NewResolver(opt Options, p *Policy, cache *Cache, up *Upstream, acc *access
 		opt.BlockTTL = 60
 	}
 	r := &Resolver{opt: opt, cache: cache, access: acc, stats: st, hinter: h}
-	r.up.Store(up)
+	r.SetUpstream(up)
 	r.policy.Store(p)
 	return r
 }
@@ -238,8 +249,11 @@ type fetchResult struct {
 }
 
 func (r *Resolver) fetch(ctx context.Context, k cacheKey) (*dns.Msg, string, error) {
+	r.upMu.RLock()
+	up := r.up
+	r.upMu.RUnlock()
 	sfKey := k.name + "|" + strconv.Itoa(int(k.qtype)) + "|" + k.ecs.String() + "|" + strconv.FormatBool(k.do) + strconv.FormatBool(k.cd)
-	v, err, _ := r.sf.Do(sfKey, func() (any, error) {
+	v, err, _ := up.sf.Do(sfKey, func() (any, error) {
 		q := new(dns.Msg)
 		q.SetQuestion(dns.Fqdn(k.name), k.qtype)
 		q.RecursionDesired = true
@@ -260,7 +274,6 @@ func (r *Resolver) fetch(ctx context.Context, k cacheKey) (*dns.Msg, string, err
 			o.Option = append(o.Option, sub)
 		}
 
-		up := r.up.Load()
 		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), up.timeout*2)
 		defer cancel()
 		m, source, err := up.Exchange(uctx, q)
@@ -270,7 +283,12 @@ func (r *Resolver) fetch(ctx context.Context, k cacheKey) (*dns.Msg, string, err
 		if m.Rcode != dns.RcodeSuccess && m.Rcode != dns.RcodeNameError {
 			return fetchResult{msg: m, source: source}, errors.New(dns.RcodeToString[m.Rcode])
 		}
-		r.cache.Set(k, m, source)
+		// A late answer from the previous group belongs only to its callers.
+		r.upMu.RLock()
+		if r.up == up {
+			r.cache.Set(k, m, source)
+		}
+		r.upMu.RUnlock()
 		return fetchResult{msg: m, source: source}, nil
 	})
 	if v == nil {
@@ -295,10 +313,7 @@ func (r *Resolver) refresh(k cacheKey, e *cacheEntry) {
 		return
 	}
 	go func() {
-		up := r.up.Load()
-		ctx, cancel := context.WithTimeout(context.Background(), up.timeout*2)
-		defer cancel()
-		_, _, _ = r.fetch(ctx, k)
+		_, _, _ = r.fetch(context.Background(), k)
 		e.fetching.Store(false)
 	}()
 }

@@ -29,6 +29,9 @@ type Upstream struct {
 }
 
 func NewUpstream(primary, fallback []string, timeout time.Duration) (*Upstream, error) {
+	if err := ValidateUpstreams(primary, fallback); err != nil {
+		return nil, err
+	}
 	u := &Upstream{timeout: timeout}
 	for _, s := range primary {
 		e, err := parseUpstream(s, timeout)
@@ -43,9 +46,6 @@ func NewUpstream(primary, fallback []string, timeout time.Duration) (*Upstream, 
 			return nil, err
 		}
 		u.fallback = append(u.fallback, e)
-	}
-	if len(u.primary) == 0 {
-		return nil, errors.New("no upstream servers")
 	}
 	return u, nil
 }
@@ -132,7 +132,18 @@ type dohUpstream struct {
 	client *http.Client
 }
 
-func (d *dohUpstream) String() string { return d.url }
+func (d *dohUpstream) String() string {
+	u, err := url.Parse(d.url)
+	if err != nil || u.Host == "" {
+		return "https://…"
+	}
+	// Provider-specific paths can themselves contain account identifiers.
+	label := "https://" + u.Host
+	if u.EscapedPath() == "/dns-query" {
+		label += "/dns-query"
+	}
+	return label
+}
 
 func (d *dohUpstream) Exchange(ctx context.Context, m *dns.Msg) (*dns.Msg, error) {
 	id := m.Id
@@ -144,17 +155,21 @@ func (d *dohUpstream) Exchange(ctx context.Context, m *dns.Msg) (*dns.Msg, error
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.url, bytes.NewReader(buf))
 	if err != nil {
-		return nil, err
+		return nil, errors.New("некорректный адрес DoH")
 	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	req.Header.Set("Accept", "application/dns-message")
 	resp, err := d.client.Do(req)
 	if err != nil {
-		return nil, err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// net/http errors can contain the entire request URL.
+		return nil, errors.New("не удалось выполнить запрос DoH")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: HTTP %d", d.url, resp.StatusCode)
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 65536))
 	if err != nil {
@@ -189,15 +204,6 @@ func sourceName(e exchanger) string {
 		if h, p, err := net.SplitHostPort(v.addr); err == nil && p == "853" {
 			return "tls://" + h
 		}
-	case *dohUpstream:
-		u, err := url.Parse(v.url)
-		if err != nil {
-			return v.url
-		}
-		u.User = nil
-		u.RawQuery = ""
-		u.Fragment = ""
-		return u.String()
 	}
 	return e.String()
 }
@@ -231,7 +237,8 @@ func (u *Upstream) race(ctx context.Context, group []exchanger, m *dns.Msg) (*dn
 			r, err := e.Exchange(ctx, q)
 			if err != nil {
 				err = fmt.Errorf("%s: %w", e, err)
-			} else if r.Id != q.Id || !sameQuestion(q, r) {
+				r = nil
+			} else if r == nil || !r.Response || r.Id != q.Id || !sameQuestion(q, r) {
 				r, err = nil, fmt.Errorf("%s: response does not match the query", e)
 			}
 			ch <- result{msg: r, source: sourceName(e), err: err}
@@ -267,13 +274,6 @@ func sameQuestion(q, r *dns.Msg) bool {
 }
 
 func ValidateUpstream(server string) error {
-	if err := validateUpstreamRaw(server); err != nil {
-		return fmt.Errorf("сервер %q: %w", server, err)
-	}
-	return nil
-}
-
-func validateUpstreamRaw(server string) error {
 	if server == "" || strings.TrimSpace(server) != server {
 		return errors.New("пустой адрес или пробелы")
 	}
@@ -302,7 +302,7 @@ func validateUpstreamRaw(server string) error {
 		return nil
 	case "https":
 		u, err := url.Parse(server)
-		if err != nil || u.Scheme != "https" || u.Host == "" {
+		if err != nil || u.Scheme != "https" || u.Host == "" || strings.HasSuffix(u.Host, ":") {
 			return errors.New("некорректный URL")
 		}
 		if u.User != nil {
@@ -316,7 +316,7 @@ func validateUpstreamRaw(server string) error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("неподдерживаемая схема %q", scheme)
+		return errors.New("неподдерживаемая схема DNS-сервера")
 	}
 }
 
@@ -418,18 +418,20 @@ func ValidateUpstreams(primary, fallback []string) error {
 	if len(primary) == 0 {
 		return errors.New("нужен хотя бы один основной сервер")
 	}
-	for _, s := range primary {
+	if len(primary) > 32 || len(fallback) > 32 {
+		return errors.New("слишком много серверов: максимум 32 на группу")
+	}
+	for i, s := range primary {
 		if err := ValidateUpstream(s); err != nil {
-			return err
+			return fmt.Errorf("основной сервер №%d: %w", i+1, err)
 		}
 	}
-	for _, s := range fallback {
+	for i, s := range fallback {
 		if err := ValidateUpstream(s); err != nil {
-			return err
+			return fmt.Errorf("резервный сервер №%d: %w", i+1, err)
 		}
 	}
-	_, err := NewUpstream(primary, fallback, time.Second)
-	return err
+	return nil
 }
 
 type ProbeResult struct {
@@ -439,13 +441,10 @@ type ProbeResult struct {
 }
 
 func ProbeUpstream(ctx context.Context, server string, timeout time.Duration) (ProbeResult, error) {
-	if err := ValidateUpstream(server); err != nil {
-		return ProbeResult{}, err
-	}
 	if timeout <= 0 {
 		timeout = 2500 * time.Millisecond
 	}
-	e, err := parseUpstream(server, timeout)
+	up, err := NewUpstream([]string{server}, nil, timeout)
 	if err != nil {
 		return ProbeResult{}, err
 	}
@@ -455,9 +454,9 @@ func ProbeUpstream(ctx context.Context, server string, timeout time.Duration) (P
 	q.SetQuestion("example.com.", dns.TypeA)
 	q.RecursionDesired = true
 	start := time.Now()
-	m, err := e.Exchange(ctx, q)
+	m, source, err := up.Exchange(ctx, q)
 	if err != nil {
-		return ProbeResult{Source: sourceName(e)}, err
+		return ProbeResult{}, err
 	}
-	return ProbeResult{Source: sourceName(e), Rcode: dns.RcodeToString[m.Rcode], MS: time.Since(start).Milliseconds()}, nil
+	return ProbeResult{Source: source, Rcode: dns.RcodeToString[m.Rcode], MS: time.Since(start).Milliseconds()}, nil
 }

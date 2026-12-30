@@ -54,7 +54,7 @@ func testResolver(f *fakeUpstream, optimistic time.Duration) (*Resolver, *Cache,
 	c.now = func() time.Time { return now }
 	up := &Upstream{primary: []exchanger{f}, timeout: time.Second}
 	r := &Resolver{opt: Options{ServeStale: true, Optimistic: optimistic}, cache: c, stats: stats.New(0)}
-	r.up.Store(up)
+	r.SetUpstream(up)
 	return r, c, &now
 }
 

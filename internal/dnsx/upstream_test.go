@@ -72,6 +72,7 @@ func TestSourceName(t *testing.T) {
 		{"tls://dns.google:8853", "tls://dns.google:8853"},
 		{"https://dns.example/dns-query", "https://dns.example/dns-query"},
 		{"https://user:secret@dns.example/dns-query?token=abc#frag", "https://dns.example/dns-query"},
+		{"https://dns.example/my-private-path?token=abc", "https://dns.example"},
 	}
 	for _, c := range cases {
 		e, err := parseUpstream(c.in, time.Second)

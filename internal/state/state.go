@@ -35,6 +35,23 @@ type BlockOverride struct {
 	Domains []string `json:"domains"`
 }
 
+// Both state.json and the admin API must distinguish false from missing or null.
+func (b *BlockOverride) UnmarshalJSON(raw []byte) error {
+	var v struct {
+		Enabled *bool    `json:"enabled"`
+		Allow   []string `json:"allow"`
+		Domains []string `json:"domains"`
+	}
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return err
+	}
+	if v.Enabled == nil {
+		return errors.New("не задано поле enabled")
+	}
+	*b = BlockOverride{Enabled: *v.Enabled, Allow: v.Allow, Domains: v.Domains}
+	return nil
+}
+
 type Data struct {
 	Tokens          []Token           `json:"tokens"`
 	Revoked         []string          `json:"revoked"`

@@ -164,6 +164,8 @@ func TestCloneCopiesBlock(t *testing.T) {
 func TestMalformedBlockTolerated(t *testing.T) {
 	cases := []string{
 		`{"block":[]}`,
+		`{"block":{}}`,
+		`{"block":{"enabled":null}}`,
 		`{"block":{"enabled":"yes"}}`,
 		`{"block":{"allow":"oneme.ru"}}`,
 	}

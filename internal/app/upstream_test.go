@@ -120,7 +120,8 @@ func TestMalformedOverrideIgnored(t *testing.T) {
 	}
 }
 
-func TestSetBaseUpstreamKeepsOverrideAndUpdatesTimeout(t *testing.T) {	a := testApp(t, []string{"8.8.8.8"}, 2500*time.Millisecond)
+func TestSetBaseUpstreamKeepsOverrideAndUpdatesTimeout(t *testing.T) {
+	a := testApp(t, []string{"8.8.8.8"}, 2500*time.Millisecond)
 	if err := a.SetUpstreams([]string{"1.1.1.1"}, nil); err != nil {
 		t.Fatal(err)
 	}

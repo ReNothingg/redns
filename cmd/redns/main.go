@@ -27,6 +27,7 @@ import (
 	"github.com/renothingg/redns/internal/app"
 	"github.com/renothingg/redns/internal/certs"
 	"github.com/renothingg/redns/internal/config"
+	"github.com/renothingg/redns/internal/dnsx"
 	"github.com/renothingg/redns/internal/lists"
 	"github.com/renothingg/redns/internal/state"
 	"github.com/renothingg/redns/internal/stats"
@@ -170,6 +171,9 @@ func cmdCheck(args []string) error {
 	_ = fs.Parse(args)
 	cfg, err := config.Load(*path)
 	if err != nil {
+		return err
+	}
+	if err := dnsx.ValidateUpstreams(cfg.Upstream.Servers, cfg.Upstream.Fallback); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -527,8 +531,8 @@ func cmdAdmin(cmd string, args []string) error {
 					if !e.Time.After(lastTime) {
 						continue
 					}
-					fmt.Printf("%s  %-15s %-4s %-8s %-6s %-40s %-8s %-12s %s\n", e.Time.Format("15:04:05"), e.Client, e.Proto,
-						e.Action, e.Type, e.Name, e.Rcode, e.Source, e.Answer)
+					fmt.Printf("%s  %-15s %-4s %-8s %-6s %-40s %-8s %-12s %6.1f ms %s\n", e.Time.Format("15:04:05"), e.Client, e.Proto,
+						e.Action, e.Type, e.Name, e.Rcode, e.Source, e.Duration, e.Answer)
 					lastTime = e.Time
 				}
 				lastSeq = v.Seq

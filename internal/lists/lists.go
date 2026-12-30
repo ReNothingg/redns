@@ -137,7 +137,11 @@ func Normalize(name string) string {
 
 // ParseDomain разбирает одну запись домена для списков из админки.
 func ParseDomain(s string) (string, error) {
-	rules := ParseLine(strings.TrimSpace(s))
+	s = strings.TrimSpace(s)
+	if len(strings.Fields(s)) != 1 {
+		return "", fmt.Errorf("ожидается один домен: %q", s)
+	}
+	rules := ParseLine(s)
 	if len(rules) == 1 && !rules[0].Exception && (rules[0].Kind == Suffix || rules[0].Kind == Exact) {
 		if _, err := netip.ParseAddr(rules[0].Value); err == nil {
 			return "", fmt.Errorf("некорректный домен: %q", s)

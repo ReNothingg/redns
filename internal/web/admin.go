@@ -548,7 +548,11 @@ func decode(r *http.Request, v any) error {
 }
 
 func decodeLimit(r *http.Request, v any, limit int64) error {
-	return json.NewDecoder(io.LimitReader(r.Body, limit)).Decode(v)
+	raw, err := io.ReadAll(http.MaxBytesReader(nil, r.Body, limit))
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, v)
 }
 
 func (a *admin) update(rw http.ResponseWriter, fn func(*state.Data) error) bool {
@@ -911,11 +915,8 @@ func (a *admin) upstreams(rw http.ResponseWriter, r *http.Request) {
 }
 
 func upstreamDetail(servers, fallback []string) string {
-	detail := "основные: " + strings.Join(servers, ", ")
-	if len(fallback) > 0 {
-		detail += " · резервные: " + strings.Join(fallback, ", ")
-	}
-	return detail
+	// Provider URLs may contain credentials, including in the path.
+	return fmt.Sprintf("основных: %d · резервных: %d", len(servers), len(fallback))
 }
 
 func (a *admin) saveUpstreams(rw http.ResponseWriter, r *http.Request) {
@@ -970,13 +971,9 @@ func blockDetail(enabled bool, allow, domains []string) string {
 }
 
 func (a *admin) saveBlock(rw http.ResponseWriter, r *http.Request) {
-	var body struct {
-		Enabled bool     `json:"enabled"`
-		Allow   []string `json:"allow"`
-		Domains []string `json:"domains"`
-	}
+	var body state.BlockOverride
 	if err := decodeLimit(r, &body, 1<<20); err != nil {
-		http.Error(rw, "bad request", http.StatusBadRequest)
+		http.Error(rw, "Некорректные настройки блокировки. Укажите enabled и списки доменов.", http.StatusBadRequest)
 		return
 	}
 	if a.w.o.SetBlock == nil || a.w.o.Block == nil {

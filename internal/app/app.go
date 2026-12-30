@@ -58,9 +58,8 @@ type App struct {
 	infos   atomic.Pointer[[]ListInfo]
 	reloadM sync.Mutex
 
-	base     []loaded
-	polCfg   *config.Config
-	blockCfg config.Block
+	base   []loaded
+	polCfg *config.Config
 
 	upBase atomic.Pointer[upstreamBase]
 	upM    sync.Mutex
@@ -125,13 +124,16 @@ func New(ctx context.Context, cfg *config.Config, version string) (*App, error) 
 	a.fetcher = lists.NewFetcher(cfg.Resolve(cfg.Lists.CacheDir))
 
 	a.polCfg = cfg
-	a.blockCfg = cfg.Block
 	base, err := loadBase(ctx, cfg, a.fetcher)
 	if err != nil {
 		return nil, err
 	}
 	a.base = base
-	pol, infos := assemblePolicy(cfg, base, a.effectiveBlock())
+	blk := a.effectiveBlock(cfg)
+	if err := checkBlockFiles(base, blk.enabled); err != nil {
+		return nil, err
+	}
+	pol, infos := assemblePolicy(cfg, base, blk)
 	a.infos.Store(&infos)
 
 	a.upBase.Store(&upstreamBase{
@@ -139,7 +141,7 @@ func New(ctx context.Context, cfg *config.Config, version string) (*App, error) 
 		fallback: append([]string(nil), cfg.Upstream.Fallback...),
 		timeout:  cfg.Upstream.Timeout,
 	})
-	eff := a.effectiveUpstream()
+	eff := a.effectiveUpstream(a.upBase.Load())
 	if eff.invalid != "" {
 		slog.Warn("upstream override ignored", "err", eff.invalid)
 	}
@@ -395,10 +397,17 @@ func (a *App) Reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	blk := a.effectiveBlock(&merged)
+	if err := checkBlockFiles(base, blk.enabled); err != nil {
+		return err
+	}
+	pol, infos := assemblePolicy(&merged, base, blk)
+	// Finish fallible work before publishing access, password or policy.
+	if err := a.setBaseUpstream(cfg.Upstream.Servers, cfg.Upstream.Fallback, cfg.Upstream.Timeout); err != nil {
+		return err
+	}
 	a.base = base
 	a.polCfg = &merged
-	a.blockCfg = cfg.Block
-	pol, infos := assemblePolicy(&merged, base, a.effectiveBlock())
 	accCfg := cfg.Access
 	a.accCfg.Store(&accCfg)
 	hash := cfg.Admin.PasswordHash
@@ -409,24 +418,13 @@ func (a *App) Reload(ctx context.Context) error {
 	a.access.Update(cfg.Access, a.store.Get())
 	a.res.SetPolicy(pol)
 	a.infos.Store(&infos)
-	if err := a.setBaseUpstream(cfg.Upstream.Servers, cfg.Upstream.Fallback, cfg.Upstream.Timeout); err != nil {
-		return err
-	}
 	a.audit.Info("Конфиг перечитан", "", "")
 	slog.Info("reloaded", "proxy_rules", pol.Proxy.Len(), "block_rules", pol.Block.Len(), "tokens", len(cfg.Access.Tokens))
 	return nil
 }
 
-func (a *App) effectiveBlock() effectiveBlock {
-	allow := inlineAllow(a.blockCfg)
-	eff := effectiveBlock{
-		enabled:       a.blockCfg.Enabled,
-		allow:         allow,
-		domains:       []string{},
-		source:        "config",
-		configEnabled: a.blockCfg.Enabled,
-		configAllow:   allow,
-	}
+func (a *App) effectiveBlock(cfg *config.Config) effectiveBlock {
+	eff := configEffectiveBlock(cfg)
 	d := a.store.Get()
 	if d.BlockInvalid != "" {
 		eff.invalid = d.BlockInvalid
@@ -435,7 +433,7 @@ func (a *App) effectiveBlock() effectiveBlock {
 	if d.Block == nil {
 		return eff
 	}
-	ovAllow, err := normalizeDomains(d.Block.Allow)
+	ovAllow, err := normalizeAllow(d.Block.Allow)
 	if err != nil {
 		eff.invalid = "сохранённые в админке правила блокировки некорректны: " + err.Error()
 		return eff
@@ -456,7 +454,7 @@ func (a *App) effectiveBlock() effectiveBlock {
 func (a *App) Block() web.BlockView {
 	a.reloadM.Lock()
 	defer a.reloadM.Unlock()
-	eff := a.effectiveBlock()
+	eff := a.effectiveBlock(a.polCfg)
 	return web.BlockView{
 		Enabled:         eff.enabled,
 		Allow:           append([]string{}, eff.allow...),
@@ -471,12 +469,15 @@ func (a *App) Block() web.BlockView {
 func (a *App) SetBlock(enabled bool, allow, domains []string) error {
 	a.reloadM.Lock()
 	defer a.reloadM.Unlock()
-	allow, err := normalizeDomains(allow)
+	allow, err := normalizeAllow(allow)
 	if err != nil {
 		return err
 	}
 	domains, err = normalizeDomains(domains)
 	if err != nil {
+		return err
+	}
+	if err := checkBlockFiles(a.base, enabled); err != nil {
 		return err
 	}
 	if _, err := a.store.Update(func(d *state.Data) error {
@@ -492,6 +493,9 @@ func (a *App) SetBlock(enabled bool, allow, domains []string) error {
 func (a *App) ResetBlock() error {
 	a.reloadM.Lock()
 	defer a.reloadM.Unlock()
+	if err := checkBlockFiles(a.base, a.polCfg.Block.Enabled); err != nil {
+		return err
+	}
 	if _, err := a.store.Update(func(d *state.Data) error {
 		d.Block = nil
 		d.BlockInvalid = ""
@@ -503,7 +507,7 @@ func (a *App) ResetBlock() error {
 }
 
 func (a *App) applyBlockLocked() error {
-	pol, infos := assemblePolicy(a.polCfg, a.base, a.effectiveBlock())
+	pol, infos := assemblePolicy(a.polCfg, a.base, a.effectiveBlock(a.polCfg))
 	a.res.SetPolicy(pol)
 	a.infos.Store(&infos)
 	return nil
@@ -523,8 +527,7 @@ func nonNil(s []string) []string {
 	return out
 }
 
-func (a *App) effectiveUpstream() effectiveUpstream {
-	base := a.upBase.Load()
+func (a *App) effectiveUpstream(base *upstreamBase) effectiveUpstream {
 	res := effectiveUpstream{
 		servers:      nonNil(base.servers),
 		fallback:     nonNil(base.fallback),
@@ -547,7 +550,7 @@ func (a *App) effectiveUpstream() effectiveUpstream {
 	return res
 }
 
-func normalizeServers(in []string) ([]string, error) {
+func normalizeServers(in []string) []string {
 	seen := map[string]bool{}
 	out := []string{}
 	for _, s := range in {
@@ -558,14 +561,13 @@ func normalizeServers(in []string) ([]string, error) {
 		seen[s] = true
 		out = append(out, s)
 	}
-	if len(out) > 32 {
-		return nil, errors.New("слишком много серверов: максимум 32")
-	}
-	return out, nil
+	return out
 }
 
 func (a *App) Upstreams() web.UpstreamView {
-	eff := a.effectiveUpstream()
+	a.upM.Lock()
+	defer a.upM.Unlock()
+	eff := a.effectiveUpstream(a.upBase.Load())
 	return web.UpstreamView{
 		Servers:         eff.servers,
 		Fallback:        eff.fallback,
@@ -578,45 +580,43 @@ func (a *App) Upstreams() web.UpstreamView {
 }
 
 func (a *App) SetUpstreams(servers, fallback []string) error {
-	a.upM.Lock()
-	defer a.upM.Unlock()
-	servers, err := normalizeServers(servers)
-	if err != nil {
-		return err
-	}
-	fallback, err = normalizeServers(fallback)
-	if err != nil {
-		return err
-	}
-	if err := dnsx.ValidateUpstreams(servers, fallback); err != nil {
-		return err
-	}
-	if _, err := a.store.Update(func(d *state.Data) error {
-		d.Upstream = &state.UpstreamOverride{Servers: servers, Fallback: fallback}
-		return nil
-	}); err != nil {
-		return err
-	}
-	return a.rebuildUpstreamLocked()
+	return a.changeUpstreams(&state.UpstreamOverride{
+		Servers: normalizeServers(servers), Fallback: normalizeServers(fallback),
+	})
 }
 
 func (a *App) ResetUpstreams() error {
+	// After a failed reload the file on disk may still require the override
+	// for a successful restart, even though the in-memory base is valid.
+	if a.cfg != nil && a.cfg.Path != "" {
+		cfg, err := config.Load(a.cfg.Path)
+		if err != nil {
+			return errors.New("не удалось прочитать config.yaml, настройки DNS сохранены")
+		}
+		if err := dnsx.ValidateUpstreams(cfg.Upstream.Servers, cfg.Upstream.Fallback); err != nil {
+			return fmt.Errorf("некорректные DNS-серверы в config.yaml: %w", err)
+		}
+	}
+	return a.changeUpstreams(nil)
+}
+
+func (a *App) changeUpstreams(override *state.UpstreamOverride) error {
 	a.upM.Lock()
 	defer a.upM.Unlock()
+	base := a.upBase.Load()
+	servers, fallback := base.servers, base.fallback
+	if override != nil {
+		servers, fallback = override.Servers, override.Fallback
+	}
+	u, err := dnsx.NewUpstream(servers, fallback, base.timeout)
+	if err != nil {
+		return err
+	}
 	if _, err := a.store.Update(func(d *state.Data) error {
-		d.Upstream = nil
+		d.Upstream = override
 		d.UpstreamInvalid = ""
 		return nil
 	}); err != nil {
-		return err
-	}
-	return a.rebuildUpstreamLocked()
-}
-
-func (a *App) rebuildUpstreamLocked() error {
-	eff := a.effectiveUpstream()
-	u, err := dnsx.NewUpstream(eff.servers, eff.fallback, eff.timeout)
-	if err != nil {
 		return err
 	}
 	a.res.SetUpstream(u)
@@ -624,14 +624,21 @@ func (a *App) rebuildUpstreamLocked() error {
 }
 
 func (a *App) setBaseUpstream(servers, fallback []string, timeout time.Duration) error {
-	a.upBase.Store(&upstreamBase{
-		servers:  append([]string(nil), servers...),
-		fallback: append([]string(nil), fallback...),
-		timeout:  timeout,
-	})
+	// Even with an active override, the reset target must be valid.
+	if err := dnsx.ValidateUpstreams(servers, fallback); err != nil {
+		return err
+	}
+	next := &upstreamBase{servers: slices.Clone(servers), fallback: slices.Clone(fallback), timeout: timeout}
 	a.upM.Lock()
 	defer a.upM.Unlock()
-	return a.rebuildUpstreamLocked()
+	eff := a.effectiveUpstream(next)
+	u, err := dnsx.NewUpstream(eff.servers, eff.fallback, eff.timeout)
+	if err != nil {
+		return err
+	}
+	a.res.SetUpstream(u)
+	a.upBase.Store(next)
+	return nil
 }
 
 func (a *App) ProbeUpstream(ctx context.Context, server string) (dnsx.ProbeResult, error) {
