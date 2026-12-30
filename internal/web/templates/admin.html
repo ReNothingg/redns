@@ -299,6 +299,8 @@
                     <input
                       class="input mono"
                       id="blk-allow-new"
+                      aria-label="Добавить исключение"
+                      spellcheck="false"
                       placeholder="example.com"
                     />
                     <button
@@ -320,6 +322,8 @@
                     <input
                       class="input mono"
                       id="blk-domains-new"
+                      aria-label="Добавить домен для блокировки"
+                      spellcheck="false"
                       placeholder="ads.example.com"
                     />
                     <button
@@ -336,7 +340,7 @@
                   (<code>block.lists</code>) и здесь не меняются. Выключение
                   отключает и списки, и ручные блокировки.
                 </p>
-                <p class="up-error hidden" id="blk-error"></p>
+                <p class="up-error hidden" id="blk-error" role="alert"></p>
                 <button class="btn" id="blk-save" type="button" disabled>
                   Сохранить
                 </button>
@@ -376,7 +380,7 @@
                 <div class="up-group">
                   <div class="up-title">
                     Резервные
-                    <span class="muted">— только если основные не ответили</span>
+                    <span class="muted">— если нет пригодного ответа от основных</span>
                   </div>
                   <div class="up-list" id="up-fallback"></div>
                   <button
@@ -397,7 +401,7 @@
                     ></span
                   >). Уже закэшированные ответы доживут до конца TTL.
                 </p>
-                <p class="up-error hidden" id="up-error"></p>
+                <p class="up-error hidden" id="up-error" role="alert"></p>
                 <button class="btn" id="up-save" type="button" disabled>
                   Сохранить
                 </button>

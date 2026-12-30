@@ -27,7 +27,7 @@
 }
 
 .log > .row.dns {
-  grid-template-columns: 72px 140px 60px minmax(0, 1fr) 82px 120px 84px 64px;
+  grid-template-columns: 66px 126px 68px minmax(0, 1fr) 78px 128px 88px 72px;
 }
 
 .log > .row.conn.err .host {
@@ -60,6 +60,54 @@
   text-align: right;
 }
 
+@media (max-width: 1260px) {
+  .log > .row.dns {
+    grid-template-columns: 66px 112px minmax(0, 1fr) 78px 108px 88px;
+    gap: 8px;
+    padding-inline: 16px;
+  }
+  .log > .row.dns .pr,
+  .log > .row.dns .ms {
+    display: none;
+  }
+}
+
+@media (max-width: 1024px) {
+  .log > .row.dns {
+    grid-template-columns: 66px minmax(0, 1fr) 112px 88px;
+  }
+  .log > .row.dns .cl,
+  .log > .row.dns .rc {
+    display: none;
+  }
+}
+
+@media (max-width: 540px) {
+  .log > .row.dns.th {
+    display: none;
+  }
+  .log > .row.dns {
+    grid-template-columns: minmax(0, 1fr) 88px;
+    gap: 3px 8px;
+  }
+  .log > .row.dns .name {
+    grid-area: 1 / 1;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .log > .row.dns .src {
+    grid-area: 2 / 1;
+  }
+  .log > .row.dns .action {
+    grid-area: 1 / 2;
+    text-align: right;
+  }
+  .log > .row.dns .time {
+    grid-area: 2 / 2;
+    text-align: right;
+  }
+}
+
 @media (max-width: 860px) {
   .log > .row {
     grid-template-columns: 64px 1fr 70px;
@@ -70,14 +118,6 @@
   }
   .log > .row.conn {
     grid-template-columns: 64px 1fr 96px;
-  }
-  .log > .row.dns {
-    grid-template-columns: 58px minmax(0, 1fr) 96px 64px;
-  }
-  .log > .row.dns .pr,
-  .log > .row.dns .rc,
-  .log > .row.dns .ms {
-    display: none;
   }
   .log > .row.ev {
     grid-template-columns: 1fr;

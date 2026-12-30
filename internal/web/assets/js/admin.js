@@ -11,9 +11,7 @@
     prev = null,
     lastClients = [],
     upDirty = false,
-    upView = null,
-    blkDirty = false,
-    blkView = null;
+    blkDirty = false;
 
   function el(tag, cls, text) {
     var e = document.createElement(tag);
@@ -130,6 +128,7 @@
   function quiet() {}
 
   function showLogin() {
+    upDirty = blkDirty = false;
     clearInterval(timer);
     $("app").classList.add("hidden");
     $("login").classList.remove("hidden");
@@ -972,7 +971,7 @@
     },
     dns: {
       path: "log",
-      sub: "DNS-запросы: что спрашивали, что ответил сервер и через что зарезолвилось.",
+      sub: "Запрошенные домены, ответы DNS-серверов и время обработки.",
       hint: "Домен, IP, proxy, block или upstream",
       note: "Последние запросы, только в памяти.",
     },
@@ -1000,16 +999,19 @@
             : "badge";
       var row = add(
         el("div", "row dns"),
-        el("span", "muted", clock(e.time)),
+        el("span", "time muted", clock(e.time)),
         el("span", "cl muted", e.client),
         el("span", "pr muted", e.proto || ""),
         el("span", "name", e.name),
         el("span", "rc muted", e.rcode || ""),
         el("span", "src muted", e.source || ""),
-        add(el("span"), el("span", cls, e.action)),
+        add(el("span", "action"), el("span", cls, e.action)),
         el("span", "ms right muted", dnsMs(e.ms)),
       );
-      row.title = e.name + (e.answer ? " → " + e.answer : "");
+      row.title = [
+        e.name + (e.answer ? " → " + e.answer : ""),
+        e.client, e.proto, e.rcode, e.source, dnsMs(e.ms),
+      ].filter(Boolean).join(" · ");
       box.appendChild(row);
     });
   }
@@ -1203,17 +1205,32 @@
   function upRow(value) {
     var input = el("input", "input mono");
     input.value = value || "";
-    input.placeholder = "8.8.8.8, tls://dns.google, https://dns.google/dns-query";
-    input.addEventListener("input", upMarkDirty);
+    input.placeholder = "8.8.8.8";
+    input.setAttribute("aria-label", "Адрес DNS-сервера");
+    input.spellcheck = false;
+    input.autocomplete = "off";
+    var revision = 0;
     var res = el("span", "up-result");
+    res.setAttribute("role", "status");
     var check = el("button", "btn sm ghost", "Проверить");
     check.type = "button";
+    check.disabled = !input.value.trim();
+    input.addEventListener("input", function () {
+      revision++;
+      res.className = "up-result";
+      res.textContent = "";
+      check.disabled = !input.value.trim();
+      upMarkDirty();
+    });
     check.addEventListener("click", function () {
       var server = input.value.trim();
+      var current = ++revision;
+      check.disabled = true;
       res.className = "up-result";
       res.textContent = "Проверяю…";
       api("POST", "upstreams/test", { server: server })
         .then(function (r) {
+          if (current !== revision) return;
           if (r.ok) {
             res.className = "up-result ok";
             res.textContent =
@@ -1221,15 +1238,19 @@
           } else if (r.rcode) {
             res.className = "up-result bad";
             res.textContent =
-              r.rcode + " · " + r.ms + " мс · " + (r.source || server);
+              r.rcode + " · " + r.ms + " мс" + (r.source ? " · " + r.source : "");
           } else {
             res.className = "up-result bad";
             res.textContent = r.error || "ошибка";
           }
         })
         .catch(function (err) {
+          if (current !== revision) return;
           res.className = "up-result bad";
           res.textContent = err.message;
+        })
+        .finally(function () {
+          if (current === revision) check.disabled = false;
         });
     });
     var rm = el("button", "btn sm ghost", "×");
@@ -1243,7 +1264,7 @@
     return row;
   }
 
-  function upCollect(id) {
+  function collectRows(id) {
     var out = [];
     $(id)
       .querySelectorAll("input")
@@ -1262,7 +1283,6 @@
   }
 
   function renderUpstreams(v) {
-    upView = v;
     var p = $("up-primary"),
       f = $("up-fallback");
     p.textContent = "";
@@ -1274,12 +1294,10 @@
       f.appendChild(upRow(s));
     });
     $("up-timeout").textContent = v.timeout_ms + " мс";
-    var cfg = (v.config_servers || []).join(", ");
-    if (v.config_fallback && v.config_fallback.length)
-      cfg += " · резервные: " + v.config_fallback.join(", ");
     $("up-status").textContent =
       v.source === "admin"
-        ? "Изменены в админке · в config.yaml: " + cfg
+        ? "Изменены в админке. В config.yaml основных серверов " +
+          (v.config_servers || []).length + ", резервных " + (v.config_fallback || []).length + "."
         : "Используются серверы из config.yaml";
     var inv = $("up-invalid");
     if (v.override_invalid) {
@@ -1300,8 +1318,40 @@
     $("up-save").disabled = true;
   }
 
+  function settingsRequest(prefix, path, render, data) {
+    var card = $(prefix + "-save").closest(".card");
+    if (card.getAttribute("aria-busy") === "true") return;
+    var error = $(prefix + "-error");
+    error.classList.add("hidden");
+    card.setAttribute("aria-busy", "true");
+    card.inert = true;
+    var controls = card.querySelectorAll(".card-head, .setting, .up-group");
+    api(data ? "POST" : "GET", path, data)
+      .then(function (value) {
+        render(value);
+        controls.forEach(function (item) { item.inert = false; });
+      })
+      .catch(function (e) {
+        error.textContent = e.message;
+        if (!data) {
+          // Don't allow a failed load to turn into a save of an empty form.
+          controls.forEach(function (item) { item.inert = true; });
+          $(prefix + "-save").disabled = true;
+          var retry = el("button", "btn sm ghost", "Повторить");
+          retry.type = "button";
+          retry.onclick = function () { settingsRequest(prefix, path, render); };
+          error.append(" ", retry);
+        }
+        error.classList.remove("hidden");
+      })
+      .finally(function () {
+        card.inert = false;
+        card.removeAttribute("aria-busy");
+      });
+  }
+
   function loadUpstreams() {
-    api("GET", "upstreams").then(renderUpstreams).catch(quiet);
+    if (!upDirty) settingsRequest("up", "upstreams", renderUpstreams);
   }
 
   $("up-add-primary").addEventListener("click", function () {
@@ -1311,23 +1361,14 @@
     upAdd("up-fallback");
   });
   $("up-save").addEventListener("click", function () {
-    var err = $("up-error");
-    err.classList.add("hidden");
-    $("up-save").disabled = true;
-    api("POST", "upstreams/save", {
-      servers: upCollect("up-primary"),
-      fallback: upCollect("up-fallback"),
-    })
-      .then(renderUpstreams)
-      .catch(function (e) {
-        $("up-save").disabled = false;
-        err.textContent = e.message;
-        err.classList.remove("hidden");
-      });
+    settingsRequest("up", "upstreams/save", renderUpstreams, {
+      servers: collectRows("up-primary"),
+      fallback: collectRows("up-fallback"),
+    });
   });
   $("up-reset").addEventListener("click", function () {
     if (!confirm("Вернуть серверы из config.yaml?")) return;
-    api("POST", "upstreams/reset").then(renderUpstreams).catch(fail);
+    settingsRequest("up", "upstreams/reset", renderUpstreams, {});
   });
 
   function blkMarkDirty() {
@@ -1339,6 +1380,8 @@
   function blkRow(value) {
     var input = el("input", "input mono");
     input.value = value || "";
+    input.setAttribute("aria-label", "Домен");
+    input.spellcheck = false;
     input.addEventListener("input", blkMarkDirty);
     var rm = el("button", "btn sm ghost", "×");
     rm.type = "button";
@@ -1349,17 +1392,6 @@
     });
     var row = add(el("div", "up-row"), input, rm);
     return row;
-  }
-
-  function blkCollect(id) {
-    var out = [];
-    $(id)
-      .querySelectorAll("input")
-      .forEach(function (inp) {
-        var v = inp.value.trim();
-        if (v) out.push(v);
-      });
-    return out;
   }
 
   function blkAdd(id, inputId) {
@@ -1373,7 +1405,8 @@
   }
 
   function renderBlock(v) {
-    blkView = v;
+    $("blk-allow-new").value = "";
+    $("blk-domains-new").value = "";
     $("blk-enabled").setAttribute("aria-checked", String(!!v.enabled));
     var cfgSummary = v.config_enabled ? "включена" : "выключена";
     if (v.config_allow && v.config_allow.length)
@@ -1412,7 +1445,7 @@
   }
 
   function loadBlock() {
-    api("GET", "block").then(renderBlock).catch(quiet);
+    if (!blkDirty) settingsRequest("blk", "block", renderBlock);
   }
 
   $("blk-enabled").addEventListener("click", function () {
@@ -1426,6 +1459,8 @@
   $("blk-domains-add").addEventListener("click", function () {
     blkAdd("blk-domains", "blk-domains-new");
   });
+  $("blk-allow-new").addEventListener("input", blkMarkDirty);
+  $("blk-domains-new").addEventListener("input", blkMarkDirty);
   $("blk-allow-new").addEventListener("keydown", function (e) {
     if (e.key === "Enter") {
       e.preventDefault();
@@ -1439,24 +1474,17 @@
     }
   });
   $("blk-save").addEventListener("click", function () {
-    var err = $("blk-error");
-    err.classList.add("hidden");
-    $("blk-save").disabled = true;
-    api("POST", "block/save", {
+    blkAdd("blk-allow", "blk-allow-new");
+    blkAdd("blk-domains", "blk-domains-new");
+    settingsRequest("blk", "block/save", renderBlock, {
       enabled: $("blk-enabled").getAttribute("aria-checked") === "true",
-      allow: blkCollect("blk-allow"),
-      domains: blkCollect("blk-domains"),
-    })
-      .then(renderBlock)
-      .catch(function (e) {
-        $("blk-save").disabled = false;
-        err.textContent = e.message;
-        err.classList.remove("hidden");
-      });
+      allow: collectRows("blk-allow"),
+      domains: collectRows("blk-domains"),
+    });
   });
   $("blk-reset").addEventListener("click", function () {
     if (!confirm("Вернуть настройки блокировки из config.yaml?")) return;
-    api("POST", "block/reset").then(renderBlock).catch(fail);
+    settingsRequest("blk", "block/reset", renderBlock, {});
   });
   $("end-others").addEventListener("click", function () {
     if (!confirm("Выкинуть из админки все остальные браузеры?")) return;

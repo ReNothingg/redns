@@ -26,6 +26,15 @@
   margin-top: 18px;
 }
 
+.up,
+.blk {
+  overflow-wrap: anywhere;
+}
+
+.up-result:empty {
+  display: none;
+}
+
 .up-title {
   font-size: 13px;
   font-weight: 600;
@@ -147,7 +156,13 @@ code.cmd {
   .setting {
     gap: 14px;
   }
-  .up-row .input {
+}
+
+@media (max-width: 540px) {
+  .up .up-row .input {
     flex-basis: 100%;
+  }
+  .card-head:has(#up-reset, #blk-reset) {
+    flex-wrap: wrap;
   }
 }
