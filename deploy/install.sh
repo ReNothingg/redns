@@ -10,7 +10,7 @@ SKIP_SYSCTL=0
 ACME_STAGING=0
 FIREWALL=1
 SSH_KEY_ONLY=0
-GO_FALLBACK_VERSION="go1.26.9"
+GO_FALLBACK_VERSION="go1.27.5"
 CONFIG=/etc/redns/config.yaml
 
 die()  { echo -e "\033[31mОшибка:\033[0m $*" >&2; exit 1; }
