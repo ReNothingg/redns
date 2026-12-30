@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -57,10 +58,22 @@ type App struct {
 	infos   atomic.Pointer[[]ListInfo]
 	reloadM sync.Mutex
 
+	base   []loaded
+	polCfg *config.Config
+
+	upBase atomic.Pointer[upstreamBase]
+	upM    sync.Mutex
+
 	dnsServers []*dns.Server
 	doq        *dnsx.DoQServer
 	httpSrvs   []*http.Server
 	locals     []*proxy.Local
+}
+
+type upstreamBase struct {
+	servers  []string
+	fallback []string
+	timeout  time.Duration
 }
 
 func New(ctx context.Context, cfg *config.Config, version string) (*App, error) {
@@ -110,13 +123,29 @@ func New(ctx context.Context, cfg *config.Config, version string) (*App, error) 
 	a.fp = dnsx.NewFingerprints()
 	a.fetcher = lists.NewFetcher(cfg.Resolve(cfg.Lists.CacheDir))
 
-	pol, infos, err := BuildPolicy(ctx, cfg, a.fetcher)
+	a.polCfg = cfg
+	base, err := loadBase(ctx, cfg, a.fetcher)
 	if err != nil {
 		return nil, err
 	}
+	a.base = base
+	blk := a.effectiveBlock(cfg)
+	if err := checkBlockFiles(base, blk.enabled); err != nil {
+		return nil, err
+	}
+	pol, infos := assemblePolicy(cfg, base, blk)
 	a.infos.Store(&infos)
 
-	up, err := dnsx.NewUpstream(cfg.Upstream.Servers, cfg.Upstream.Fallback, cfg.Upstream.Timeout)
+	a.upBase.Store(&upstreamBase{
+		servers:  append([]string(nil), cfg.Upstream.Servers...),
+		fallback: append([]string(nil), cfg.Upstream.Fallback...),
+		timeout:  cfg.Upstream.Timeout,
+	})
+	eff := a.effectiveUpstream(a.upBase.Load())
+	if eff.invalid != "" {
+		slog.Warn("upstream override ignored", "err", eff.invalid)
+	}
+	up, err := dnsx.NewUpstream(eff.servers, eff.fallback, eff.timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -207,15 +236,22 @@ func (a *App) Start(ctx context.Context) error {
 			p := a.res.Policy()
 			return web.Info{ProxyRules: p.Proxy.Len(), BlockRules: p.Block.Len(), CacheSize: a.res.Cache().Len()}
 		},
-		Proxy:        a.proxy,
-		Stats:        a.stats,
-		Store:        a.store,
-		Apply:        func(d state.Data) { a.access.Update(*a.accCfg.Load(), d) },
-		PasswordHash: func() string { return *a.pwHash.Load() },
-		AdminPublic:  func() bool { return a.adminPub.Load() },
-		Audit:        a.audit,
-		KeyedDoT:     a.certs.KeyedDoT,
-		SessionsPath: filepath.Join(filepath.Dir(cfg.Resolve(cfg.State)), "admin-sessions.json"),
+		Proxy:          a.proxy,
+		Stats:          a.stats,
+		Store:          a.store,
+		Apply:          func(d state.Data) { a.access.Update(*a.accCfg.Load(), d) },
+		Upstreams:      a.Upstreams,
+		SetUpstreams:   a.SetUpstreams,
+		ResetUpstreams: a.ResetUpstreams,
+		ProbeUpstream:  a.ProbeUpstream,
+		Block:          a.Block,
+		SetBlock:       a.SetBlock,
+		ResetBlock:     a.ResetBlock,
+		PasswordHash:   func() string { return *a.pwHash.Load() },
+		AdminPublic:    func() bool { return a.adminPub.Load() },
+		Audit:          a.audit,
+		KeyedDoT:       a.certs.KeyedDoT,
+		SessionsPath:   filepath.Join(filepath.Dir(cfg.Resolve(cfg.State)), "admin-sessions.json"),
 	})
 
 	httpsSrv := &http.Server{
@@ -357,10 +393,21 @@ func (a *App) Reload(ctx context.Context) error {
 	merged.Proxy.Isolate = cfg.Proxy.Isolate
 	merged.Block = cfg.Block
 	merged.Hosts = cfg.Hosts
-	pol, infos, err := BuildPolicy(ctx, &merged, a.fetcher)
+	base, err := loadBase(ctx, &merged, a.fetcher)
 	if err != nil {
 		return err
 	}
+	blk := a.effectiveBlock(&merged)
+	if err := checkBlockFiles(base, blk.enabled); err != nil {
+		return err
+	}
+	pol, infos := assemblePolicy(&merged, base, blk)
+	// Finish fallible work before publishing access, password or policy.
+	if err := a.setBaseUpstream(cfg.Upstream.Servers, cfg.Upstream.Fallback, cfg.Upstream.Timeout); err != nil {
+		return err
+	}
+	a.base = base
+	a.polCfg = &merged
 	accCfg := cfg.Access
 	a.accCfg.Store(&accCfg)
 	hash := cfg.Admin.PasswordHash
@@ -374,6 +421,229 @@ func (a *App) Reload(ctx context.Context) error {
 	a.audit.Info("Конфиг перечитан", "", "")
 	slog.Info("reloaded", "proxy_rules", pol.Proxy.Len(), "block_rules", pol.Block.Len(), "tokens", len(cfg.Access.Tokens))
 	return nil
+}
+
+func (a *App) effectiveBlock(cfg *config.Config) effectiveBlock {
+	eff := configEffectiveBlock(cfg)
+	d := a.store.Get()
+	if d.BlockInvalid != "" {
+		eff.invalid = d.BlockInvalid
+		return eff
+	}
+	if d.Block == nil {
+		return eff
+	}
+	ovAllow, err := normalizeAllow(d.Block.Allow)
+	if err != nil {
+		eff.invalid = "сохранённые в админке правила блокировки некорректны: " + err.Error()
+		return eff
+	}
+	ovDomains, err := normalizeDomains(d.Block.Domains)
+	if err != nil {
+		eff.invalid = "сохранённые в админке правила блокировки некорректны: " + err.Error()
+		return eff
+	}
+	eff.enabled = d.Block.Enabled
+	eff.allow = ovAllow
+	eff.domains = ovDomains
+	eff.source = "admin"
+	eff.invalid = ""
+	return eff
+}
+
+func (a *App) Block() web.BlockView {
+	a.reloadM.Lock()
+	defer a.reloadM.Unlock()
+	eff := a.effectiveBlock(a.polCfg)
+	return web.BlockView{
+		Enabled:         eff.enabled,
+		Allow:           append([]string{}, eff.allow...),
+		Domains:         append([]string{}, eff.domains...),
+		Source:          eff.source,
+		ConfigEnabled:   eff.configEnabled,
+		ConfigAllow:     append([]string{}, eff.configAllow...),
+		OverrideInvalid: eff.invalid,
+	}
+}
+
+func (a *App) SetBlock(enabled bool, allow, domains []string) error {
+	a.reloadM.Lock()
+	defer a.reloadM.Unlock()
+	allow, err := normalizeAllow(allow)
+	if err != nil {
+		return err
+	}
+	domains, err = normalizeDomains(domains)
+	if err != nil {
+		return err
+	}
+	if err := checkBlockFiles(a.base, enabled); err != nil {
+		return err
+	}
+	if _, err := a.store.Update(func(d *state.Data) error {
+		d.Block = &state.BlockOverride{Enabled: enabled, Allow: allow, Domains: domains}
+		d.BlockInvalid = ""
+		return nil
+	}); err != nil {
+		return err
+	}
+	return a.applyBlockLocked()
+}
+
+func (a *App) ResetBlock() error {
+	a.reloadM.Lock()
+	defer a.reloadM.Unlock()
+	if err := checkBlockFiles(a.base, a.polCfg.Block.Enabled); err != nil {
+		return err
+	}
+	if _, err := a.store.Update(func(d *state.Data) error {
+		d.Block = nil
+		d.BlockInvalid = ""
+		return nil
+	}); err != nil {
+		return err
+	}
+	return a.applyBlockLocked()
+}
+
+func (a *App) applyBlockLocked() error {
+	pol, infos := assemblePolicy(a.polCfg, a.base, a.effectiveBlock(a.polCfg))
+	a.res.SetPolicy(pol)
+	a.infos.Store(&infos)
+	return nil
+}
+
+type effectiveUpstream struct {
+	servers, fallback         []string
+	baseServers, baseFallback []string
+	timeout                   time.Duration
+	source                    string
+	invalid                   string
+}
+
+func nonNil(s []string) []string {
+	out := make([]string, len(s))
+	copy(out, s)
+	return out
+}
+
+func (a *App) effectiveUpstream(base *upstreamBase) effectiveUpstream {
+	res := effectiveUpstream{
+		servers:      nonNil(base.servers),
+		fallback:     nonNil(base.fallback),
+		baseServers:  nonNil(base.servers),
+		baseFallback: nonNil(base.fallback),
+		timeout:      base.timeout,
+		source:       "config",
+	}
+	if d := a.store.Get(); d.UpstreamInvalid != "" {
+		res.invalid = d.UpstreamInvalid
+	} else if d.Upstream != nil {
+		if err := dnsx.ValidateUpstreams(d.Upstream.Servers, d.Upstream.Fallback); err != nil {
+			res.invalid = err.Error()
+		} else {
+			res.servers = nonNil(d.Upstream.Servers)
+			res.fallback = nonNil(d.Upstream.Fallback)
+			res.source = "admin"
+		}
+	}
+	return res
+}
+
+func normalizeServers(in []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+func (a *App) Upstreams() web.UpstreamView {
+	a.upM.Lock()
+	defer a.upM.Unlock()
+	eff := a.effectiveUpstream(a.upBase.Load())
+	return web.UpstreamView{
+		Servers:         eff.servers,
+		Fallback:        eff.fallback,
+		Source:          eff.source,
+		ConfigServers:   eff.baseServers,
+		ConfigFallback:  eff.baseFallback,
+		TimeoutMs:       eff.timeout.Milliseconds(),
+		OverrideInvalid: eff.invalid,
+	}
+}
+
+func (a *App) SetUpstreams(servers, fallback []string) error {
+	return a.changeUpstreams(&state.UpstreamOverride{
+		Servers: normalizeServers(servers), Fallback: normalizeServers(fallback),
+	})
+}
+
+func (a *App) ResetUpstreams() error {
+	// After a failed reload the file on disk may still require the override
+	// for a successful restart, even though the in-memory base is valid.
+	if a.cfg != nil && a.cfg.Path != "" {
+		cfg, err := config.Load(a.cfg.Path)
+		if err != nil {
+			return errors.New("не удалось прочитать config.yaml, настройки DNS сохранены")
+		}
+		if err := dnsx.ValidateUpstreams(cfg.Upstream.Servers, cfg.Upstream.Fallback); err != nil {
+			return fmt.Errorf("некорректные DNS-серверы в config.yaml: %w", err)
+		}
+	}
+	return a.changeUpstreams(nil)
+}
+
+func (a *App) changeUpstreams(override *state.UpstreamOverride) error {
+	a.upM.Lock()
+	defer a.upM.Unlock()
+	base := a.upBase.Load()
+	servers, fallback := base.servers, base.fallback
+	if override != nil {
+		servers, fallback = override.Servers, override.Fallback
+	}
+	u, err := dnsx.NewUpstream(servers, fallback, base.timeout)
+	if err != nil {
+		return err
+	}
+	if _, err := a.store.Update(func(d *state.Data) error {
+		d.Upstream = override
+		d.UpstreamInvalid = ""
+		return nil
+	}); err != nil {
+		return err
+	}
+	a.res.SetUpstream(u)
+	return nil
+}
+
+func (a *App) setBaseUpstream(servers, fallback []string, timeout time.Duration) error {
+	// Even with an active override, the reset target must be valid.
+	if err := dnsx.ValidateUpstreams(servers, fallback); err != nil {
+		return err
+	}
+	next := &upstreamBase{servers: slices.Clone(servers), fallback: slices.Clone(fallback), timeout: timeout}
+	a.upM.Lock()
+	defer a.upM.Unlock()
+	eff := a.effectiveUpstream(next)
+	u, err := dnsx.NewUpstream(eff.servers, eff.fallback, eff.timeout)
+	if err != nil {
+		return err
+	}
+	a.res.SetUpstream(u)
+	a.upBase.Store(next)
+	return nil
+}
+
+func (a *App) ProbeUpstream(ctx context.Context, server string) (dnsx.ProbeResult, error) {
+	base := a.upBase.Load()
+	return dnsx.ProbeUpstream(ctx, strings.TrimSpace(server), base.timeout)
 }
 
 func (a *App) Shutdown(ctx context.Context) {

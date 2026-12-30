@@ -22,6 +22,10 @@ geforcenow.com
 gfn.am
 cloudmatchbeta.nvidiagrid.net
 
+# PlayStation: обновления игр и системы (CDN)
+prod.dl.playstation.net
+update.playstation.net
+
 # Разное
 marvelsnap.com
 snapgametech.com

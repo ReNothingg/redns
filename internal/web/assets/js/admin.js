@@ -9,7 +9,9 @@
     timer = null;
   var hist = { q: [], b: [], c: [], o: [] },
     prev = null,
-    lastClients = [];
+    lastClients = [],
+    upDirty = false,
+    blkDirty = false;
 
   function el(tag, cls, text) {
     var e = document.createElement(tag);
@@ -126,6 +128,7 @@
   function quiet() {}
 
   function showLogin() {
+    upDirty = blkDirty = false;
     clearInterval(timer);
     $("app").classList.add("hidden");
     $("login").classList.remove("hidden");
@@ -158,7 +161,11 @@
     });
     if (v === "devices") refreshPeople();
     if (v === "log") loadLog();
-    if (v === "settings") loadSessions();
+    if (v === "settings") {
+      loadSessions();
+      loadUpstreams();
+      loadBlock();
+    }
     window.scrollTo(0, 0);
   }
   window.addEventListener("hashchange", route);
@@ -964,8 +971,8 @@
     },
     dns: {
       path: "log",
-      sub: "DNS-запросы: что спрашивали и что ответил сервер.",
-      hint: "Домен, IP, proxy или block",
+      sub: "Запрошенные домены, ответы DNS-серверов и время обработки.",
+      hint: "Домен, IP, proxy, block или upstream",
       note: "Последние запросы, только в памяти.",
     },
     audit: {
@@ -978,6 +985,10 @@
   function who(e) {
     return e.device || e.client;
   }
+  function dnsMs(n) {
+    n = n || 0;
+    return (n < 10 ? n.toFixed(1) : Math.round(n)) + " мс";
+  }
   function renderDNS(box, list) {
     list.slice(0, 150).forEach(function (e) {
       var cls =
@@ -986,15 +997,22 @@
           : e.action === "block"
             ? "badge block"
             : "badge";
-      box.appendChild(
-        add(
-          el("div", "row"),
-          el("span", "muted", clock(e.time)),
-          el("span", "cl muted", e.client),
-          el("span", null, e.name),
-          add(el("span"), el("span", cls, e.action)),
-        ),
+      var row = add(
+        el("div", "row dns"),
+        el("span", "time muted", clock(e.time)),
+        el("span", "cl muted", e.client),
+        el("span", "pr muted", e.proto || ""),
+        el("span", "name", e.name),
+        el("span", "rc muted", e.rcode || ""),
+        el("span", "src muted", e.source || ""),
+        add(el("span", "action"), el("span", cls, e.action)),
+        el("span", "ms right muted", dnsMs(e.ms)),
       );
+      row.title = [
+        e.name + (e.answer ? " → " + e.answer : ""),
+        e.client, e.proto, e.rcode, e.source, dnsMs(e.ms),
+      ].filter(Boolean).join(" · ");
+      box.appendChild(row);
     });
   }
   function renderConns(box, list) {
@@ -1032,6 +1050,37 @@
       );
     });
   }
+  function logHead(box, tab) {
+    var cols = {
+      conns: [
+        ["", "Время"],
+        ["cl", "Клиент"],
+        ["host", "Сайт"],
+        ["right", "Трафик"],
+      ],
+      dns: [
+        ["", "Время"],
+        ["cl", "Клиент"],
+        ["pr", "Протокол"],
+        ["name", "Домен"],
+        ["rc", "Код"],
+        ["src", "Источник"],
+        ["", "Действие"],
+        ["ms right", "Задержка"],
+      ],
+      audit: [
+        ["", "Время"],
+        ["act", "Событие"],
+        ["cl", "IP"],
+      ],
+    }[tab];
+    var rowCls = { conns: "conn", dns: "dns", audit: "ev" }[tab];
+    var row = el("div", "row th " + rowCls);
+    cols.forEach(function (c) {
+      row.appendChild(el("span", (c[0] ? c[0] + " " : "") + "muted", c[1]));
+    });
+    box.appendChild(row);
+  }
   function loadLog() {
     var tab = logTab,
       t = tabs[tab];
@@ -1050,6 +1099,7 @@
         if (tab !== logTab) return;
         var box = $("log");
         box.textContent = "";
+        logHead(box, tab);
         if (!list.length) {
           box.appendChild(
             el("div", "empty", logQuery ? "Ничего не нашлось" : "Пока пусто"),
@@ -1145,6 +1195,297 @@
   function loadSessions() {
     api("GET", "sessions").then(renderSessions).catch(quiet);
   }
+
+  function upMarkDirty() {
+    upDirty = true;
+    $("up-save").disabled = false;
+    $("up-error").classList.add("hidden");
+  }
+
+  function upRow(value) {
+    var input = el("input", "input mono");
+    input.value = value || "";
+    input.placeholder = "8.8.8.8";
+    input.setAttribute("aria-label", "Адрес DNS-сервера");
+    input.spellcheck = false;
+    input.autocomplete = "off";
+    var revision = 0;
+    var res = el("span", "up-result");
+    res.setAttribute("role", "status");
+    var check = el("button", "btn sm ghost", "Проверить");
+    check.type = "button";
+    check.disabled = !input.value.trim();
+    input.addEventListener("input", function () {
+      revision++;
+      res.className = "up-result";
+      res.textContent = "";
+      check.disabled = !input.value.trim();
+      upMarkDirty();
+    });
+    check.addEventListener("click", function () {
+      var server = input.value.trim();
+      var current = ++revision;
+      check.disabled = true;
+      res.className = "up-result";
+      res.textContent = "Проверяю…";
+      api("POST", "upstreams/test", { server: server })
+        .then(function (r) {
+          if (current !== revision) return;
+          if (r.ok) {
+            res.className = "up-result ok";
+            res.textContent =
+              "OK · " + r.ms + " мс" + (r.source ? " · " + r.source : "");
+          } else if (r.rcode) {
+            res.className = "up-result bad";
+            res.textContent =
+              r.rcode + " · " + r.ms + " мс" + (r.source ? " · " + r.source : "");
+          } else {
+            res.className = "up-result bad";
+            res.textContent = r.error || "ошибка";
+          }
+        })
+        .catch(function (err) {
+          if (current !== revision) return;
+          res.className = "up-result bad";
+          res.textContent = err.message;
+        })
+        .finally(function () {
+          if (current === revision) check.disabled = false;
+        });
+    });
+    var rm = el("button", "btn sm ghost", "×");
+    rm.type = "button";
+    rm.setAttribute("aria-label", "Удалить сервер");
+    rm.addEventListener("click", function () {
+      row.remove();
+      upMarkDirty();
+    });
+    var row = add(el("div", "up-row"), input, check, rm, res);
+    return row;
+  }
+
+  function collectRows(id) {
+    var out = [];
+    $(id)
+      .querySelectorAll("input")
+      .forEach(function (inp) {
+        var v = inp.value.trim();
+        if (v) out.push(v);
+      });
+    return out;
+  }
+
+  function upAdd(id) {
+    var row = upRow("");
+    $(id).appendChild(row);
+    upMarkDirty();
+    row.querySelector("input").focus();
+  }
+
+  function renderUpstreams(v) {
+    var p = $("up-primary"),
+      f = $("up-fallback");
+    p.textContent = "";
+    f.textContent = "";
+    (v.servers || []).forEach(function (s) {
+      p.appendChild(upRow(s));
+    });
+    (v.fallback || []).forEach(function (s) {
+      f.appendChild(upRow(s));
+    });
+    $("up-timeout").textContent = v.timeout_ms + " мс";
+    $("up-status").textContent =
+      v.source === "admin"
+        ? "Изменены в админке. В config.yaml основных серверов " +
+          (v.config_servers || []).length + ", резервных " + (v.config_fallback || []).length + "."
+        : "Используются серверы из config.yaml";
+    var inv = $("up-invalid");
+    if (v.override_invalid) {
+      inv.textContent =
+        "Сохранённый в админке список невалиден и не используется: " +
+        v.override_invalid +
+        ". Сейчас работают серверы из config.yaml.";
+      inv.classList.remove("hidden");
+    } else {
+      inv.classList.add("hidden");
+    }
+    $("up-reset").classList.toggle(
+      "hidden",
+      !(v.source === "admin" || v.override_invalid),
+    );
+    $("up-error").classList.add("hidden");
+    upDirty = false;
+    $("up-save").disabled = true;
+  }
+
+  function settingsRequest(prefix, path, render, data) {
+    var card = $(prefix + "-save").closest(".card");
+    if (card.getAttribute("aria-busy") === "true") return;
+    var error = $(prefix + "-error");
+    error.classList.add("hidden");
+    card.setAttribute("aria-busy", "true");
+    card.inert = true;
+    var controls = card.querySelectorAll(".card-head, .setting, .up-group");
+    api(data ? "POST" : "GET", path, data)
+      .then(function (value) {
+        render(value);
+        controls.forEach(function (item) { item.inert = false; });
+      })
+      .catch(function (e) {
+        error.textContent = e.message;
+        if (!data) {
+          // Don't allow a failed load to turn into a save of an empty form.
+          controls.forEach(function (item) { item.inert = true; });
+          $(prefix + "-save").disabled = true;
+          var retry = el("button", "btn sm ghost", "Повторить");
+          retry.type = "button";
+          retry.onclick = function () { settingsRequest(prefix, path, render); };
+          error.append(" ", retry);
+        }
+        error.classList.remove("hidden");
+      })
+      .finally(function () {
+        card.inert = false;
+        card.removeAttribute("aria-busy");
+      });
+  }
+
+  function loadUpstreams() {
+    if (!upDirty) settingsRequest("up", "upstreams", renderUpstreams);
+  }
+
+  $("up-add-primary").addEventListener("click", function () {
+    upAdd("up-primary");
+  });
+  $("up-add-fallback").addEventListener("click", function () {
+    upAdd("up-fallback");
+  });
+  $("up-save").addEventListener("click", function () {
+    settingsRequest("up", "upstreams/save", renderUpstreams, {
+      servers: collectRows("up-primary"),
+      fallback: collectRows("up-fallback"),
+    });
+  });
+  $("up-reset").addEventListener("click", function () {
+    if (!confirm("Вернуть серверы из config.yaml?")) return;
+    settingsRequest("up", "upstreams/reset", renderUpstreams, {});
+  });
+
+  function blkMarkDirty() {
+    blkDirty = true;
+    $("blk-save").disabled = false;
+    $("blk-error").classList.add("hidden");
+  }
+
+  function blkRow(value) {
+    var input = el("input", "input mono");
+    input.value = value || "";
+    input.setAttribute("aria-label", "Домен");
+    input.spellcheck = false;
+    input.addEventListener("input", blkMarkDirty);
+    var rm = el("button", "btn sm ghost", "×");
+    rm.type = "button";
+    rm.setAttribute("aria-label", "Удалить домен");
+    rm.addEventListener("click", function () {
+      row.remove();
+      blkMarkDirty();
+    });
+    var row = add(el("div", "up-row"), input, rm);
+    return row;
+  }
+
+  function blkAdd(id, inputId) {
+    var field = $(inputId);
+    var v = field.value.trim();
+    if (!v) return;
+    $(id).appendChild(blkRow(v));
+    field.value = "";
+    blkMarkDirty();
+    field.focus();
+  }
+
+  function renderBlock(v) {
+    $("blk-allow-new").value = "";
+    $("blk-domains-new").value = "";
+    $("blk-enabled").setAttribute("aria-checked", String(!!v.enabled));
+    var cfgSummary = v.config_enabled ? "включена" : "выключена";
+    if (v.config_allow && v.config_allow.length)
+      cfgSummary += ", исключения: " + v.config_allow.join(", ");
+    $("blk-status").textContent =
+      v.source === "admin"
+        ? "Изменено в админке · в config.yaml: " + cfgSummary
+        : "Используется config.yaml";
+    var inv = $("blk-invalid");
+    if (v.override_invalid) {
+      inv.textContent =
+        "Сохранённые в админке настройки невалидны и не используются: " +
+        v.override_invalid +
+        ". Сейчас работают настройки из config.yaml.";
+      inv.classList.remove("hidden");
+    } else {
+      inv.classList.add("hidden");
+    }
+    $("blk-reset").classList.toggle(
+      "hidden",
+      !(v.source === "admin" || v.override_invalid),
+    );
+    var a = $("blk-allow"),
+      d = $("blk-domains");
+    a.textContent = "";
+    d.textContent = "";
+    (v.allow || []).forEach(function (x) {
+      a.appendChild(blkRow(x));
+    });
+    (v.domains || []).forEach(function (x) {
+      d.appendChild(blkRow(x));
+    });
+    $("blk-error").classList.add("hidden");
+    blkDirty = false;
+    $("blk-save").disabled = true;
+  }
+
+  function loadBlock() {
+    if (!blkDirty) settingsRequest("blk", "block", renderBlock);
+  }
+
+  $("blk-enabled").addEventListener("click", function () {
+    var next = $("blk-enabled").getAttribute("aria-checked") !== "true";
+    $("blk-enabled").setAttribute("aria-checked", String(next));
+    blkMarkDirty();
+  });
+  $("blk-allow-add").addEventListener("click", function () {
+    blkAdd("blk-allow", "blk-allow-new");
+  });
+  $("blk-domains-add").addEventListener("click", function () {
+    blkAdd("blk-domains", "blk-domains-new");
+  });
+  $("blk-allow-new").addEventListener("input", blkMarkDirty);
+  $("blk-domains-new").addEventListener("input", blkMarkDirty);
+  $("blk-allow-new").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      blkAdd("blk-allow", "blk-allow-new");
+    }
+  });
+  $("blk-domains-new").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      blkAdd("blk-domains", "blk-domains-new");
+    }
+  });
+  $("blk-save").addEventListener("click", function () {
+    blkAdd("blk-allow", "blk-allow-new");
+    blkAdd("blk-domains", "blk-domains-new");
+    settingsRequest("blk", "block/save", renderBlock, {
+      enabled: $("blk-enabled").getAttribute("aria-checked") === "true",
+      allow: collectRows("blk-allow"),
+      domains: collectRows("blk-domains"),
+    });
+  });
+  $("blk-reset").addEventListener("click", function () {
+    if (!confirm("Вернуть настройки блокировки из config.yaml?")) return;
+    settingsRequest("blk", "block/reset", renderBlock, {});
+  });
   $("end-others").addEventListener("click", function () {
     if (!confirm("Выкинуть из админки все остальные браузеры?")) return;
     api("POST", "sessions/end-others").then(loadSessions).catch(fail);
