@@ -52,7 +52,7 @@ Usage:
   redns log      [-admin addr] [-n N] [-f] [filter]   recent DNS queries
   redns clients  [-admin addr]        known/authorized clients
   redns lists    [-admin addr]        loaded lists and rule counts
-  redns why      [-admin addr] name   which rule handles a name
+  redns why      [-admin addr] [-rule] name...   routing decisions and matching rules
   redns reload   [-admin addr]        reload lists, tokens, allow lists
   redns version
 `, version)
@@ -468,6 +468,10 @@ func cmdAdmin(cmd string, args []string) error {
 	addr := fs.String("admin", "127.0.0.1:8053", "admin API address")
 	n := fs.Int("n", 50, "number of log entries")
 	follow := fs.Bool("f", false, "follow the query log")
+	var showRule bool
+	if cmd == "why" {
+		fs.BoolVar(&showRule, "rule", false, "show matching proxy or block rule")
+	}
 	_ = fs.Parse(args)
 	switch cmd {
 	case "stats", "clients", "lists":
@@ -478,18 +482,23 @@ func cmdAdmin(cmd string, args []string) error {
 		b, _ := json.MarshalIndent(v, "", "  ")
 		fmt.Println(string(b))
 	case "why":
-		if fs.NArg() != 1 {
-			return fmt.Errorf("usage: redns why <name>")
+		if fs.NArg() == 0 {
+			return fmt.Errorf("usage: redns why [-rule] <name> [name...]")
 		}
-		var v map[string]string
-		if err := adminGet(*addr, "/check?name="+url.QueryEscape(fs.Arg(0)), &v); err != nil {
-			return err
+		for _, name := range fs.Args() {
+			var v map[string]string
+			if err := adminGet(*addr, "/check?name="+url.QueryEscape(name), &v); err != nil {
+				return err
+			}
+			fmt.Printf("%s → %s", v["name"], v["action"])
+			if v["exit"] != "" {
+				fmt.Printf(" via %s", v["exit"])
+			}
+			if showRule && v["rule"] != "" {
+				fmt.Printf(" [%s]", v["rule"])
+			}
+			fmt.Println()
 		}
-		fmt.Printf("%s → %s", v["name"], v["action"])
-		if v["exit"] != "" {
-			fmt.Printf(" via %s", v["exit"])
-		}
-		fmt.Println()
 	case "reload":
 		resp, err := http.Post("http://"+*addr+"/reload", "text/plain", nil)
 		if err != nil {

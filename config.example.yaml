@@ -63,6 +63,11 @@ cache:
   max_ttl: 24h
 
 proxy:
+  # До 16 точных имён. При серии подключений держит один запасной TCP-сокет
+  # до 4 секунд. Только для прямых TLS-маршрутов. Требуется перезапуск.
+  # preconnect: [chatgpt.com, ws.chatgpt.com, codex-cloud-backend.chatgpt.com]
+  # Для повторных загрузок Sound можно добавить в этот массив точные имена,
+  # например sdmntpritalynorth.oaiusercontent.com и sdmntpreastus2.oaiusercontent.com.
   lists:
     # Сайты, которые банят IP хостера, через WARP. Нужен выход warp в exits ниже.
     # - file: lists/warp.txt
